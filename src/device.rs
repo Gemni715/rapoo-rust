@@ -207,10 +207,27 @@ impl Device {
                     norm = norm[1..].to_vec();
                 }
                 if norm.is_empty() {
+                    // Nothing at all within ACCEPT: the frame was lost (or
+                    // the device never heard it — e.g. it ignores RF while
+                    // plugged in). Resend, up to SENDS.
+                    if sent.elapsed() >= ACCEPT {
+                        log::debug!(
+                            "dongle: no answer within {}ms, resend #{}",
+                            ACCEPT.as_millis(),
+                            send + 1
+                        );
+                        break;
+                    }
                     continue;
                 }
                 if norm[0] != protocol::ACK_OK {
                     busy = true;
+                    // Busy that never resolves into an OK: resend after
+                    // BUDGET so a deaf link cannot hang the engine.
+                    if sent.elapsed() >= BUDGET {
+                        log::debug!("dongle: stuck busy, resend #{}", send + 1);
+                        break;
+                    }
                     continue;
                 }
                 if busy {
