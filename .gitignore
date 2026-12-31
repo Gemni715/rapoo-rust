@@ -1,4 +1,5 @@
 /target
 /rapoo-target
 /pkg
-/rapoo-*.pkg.tar.zst
+src/rapoo-target
+rapoo-*.pkg.tar.zst
