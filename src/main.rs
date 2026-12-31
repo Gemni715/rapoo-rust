@@ -1,0 +1,649 @@
+//! rapoo — Linux port of RapooGameDev (Rapoo gaming device software).
+//!
+//! CLI + GUI over the Rapoo vendor protocol (report 0xBA, verified against
+//! Windows driver 1.6.29). Subcommands mirror the original app's functions.
+
+mod catalog;
+mod config;
+mod device;
+mod eeprom;
+mod firmware;
+mod gui;
+mod hidraw;
+mod protocol;
+
+use std::process::ExitCode;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+
+use crate::catalog::Catalog;
+use crate::config::Config;
+use crate::device::{Device, Link};
+use crate::eeprom::{Settings, DEBOUNCE_MS};
+use crate::firmware::FirmwarePackage;
+use crate::protocol::{code_to_hz, hz_to_code, StatusReport};
+
+#[derive(Parser)]
+#[command(
+    name = "rapoo",
+    version,
+    about = "Rapoo device software for Linux (port of RapooGameDev)"
+)]
+struct Cli {
+    /// Select the 2.4 GHz dongle link instead of the wired one.
+    #[arg(long, global = true)]
+    dongle: bool,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List connected Rapoo hidraw nodes and catalog matches.
+    List,
+    /// Show device information (model, firmware, battery, link).
+    Info {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read settings (all, or the given fields).
+    Get {
+        /// Field names, e.g. dpi.1 polling.wireless sleep.
+        #[arg(trailing_var_arg = true)]
+        fields: Vec<String>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set one setting: `rapoo set <field> <value>`.
+    Set {
+        /// Field name (dpi.1..dpi.7, dpi.active, polling.wireless,
+        /// polling.cable, scan, lod, motion, snap, ripple, glass, angle,
+        /// debounce.press, debounce.release, sleep).
+        field: String,
+        /// New value.
+        value: String,
+    },
+    /// Live-monitor pushed status reports (Ctrl-C to stop).
+    Monitor {
+        /// Refresh interval in seconds for on-demand queries.
+        #[arg(long, default_value_t = 5)]
+        interval: u64,
+    },
+    /// Open the graphical interface.
+    Gui,
+    /// Firmware: `rapoo update <pkg.zip>` or `rapoo update --list [dir]`.
+    Update {
+        /// Package path (zip). Omitted with --list to scan directories.
+        package: Option<std::path::PathBuf>,
+        /// List available packages instead of flashing.
+        #[arg(long)]
+        list: bool,
+        /// Directory to scan for packages (with --list).
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// Flash even when the version looks unchanged.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Dump a raw EEPROM region: `rapoo dump <addr> <len>`.
+    Dump {
+        /// Address (hex or decimal).
+        addr: String,
+        /// Length in bytes.
+        len: usize,
+    },
+    /// Show the saved user configuration file.
+    ConfigShow,
+}
+
+fn main() -> ExitCode {
+    env_logger::init();
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            let mut src = e.root_cause();
+            while let Some(c) = src.source() {
+                eprintln!("  caused by: {c}");
+                src = c;
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::List => cmd_list(),
+        Cmd::Info { json } => cmd_info(cli.dongle, json),
+        Cmd::Get { fields, json } => cmd_get(cli.dongle, &fields, json),
+        Cmd::Set { field, value } => cmd_set(cli.dongle, &field, &value),
+        Cmd::Monitor { interval } => cmd_monitor(cli.dongle, interval),
+        Cmd::Gui => gui::run().map_err(|e| anyhow::anyhow!("gui: {e}")),
+        Cmd::Update {
+            package,
+            list,
+            dir,
+            force,
+        } => cmd_update(package, list, dir, force, cli.dongle),
+        Cmd::Dump { addr, len } => cmd_dump(cli.dongle, &addr, len),
+        Cmd::ConfigShow => cmd_config_show(),
+    }
+}
+
+/// Connect helper: pick + open a device, returning it with its catalog name.
+fn connect(dongle: bool) -> Result<(Device, String, u16, u16)> {
+    let catalog = Catalog::load()?;
+    let found = device::pick(&catalog, dongle)?;
+    let profile = catalog.resolve(found.node.vid, found.node.pid);
+    let dev = Device::open(&found, &profile.name)?;
+    Ok((dev, profile.name, found.node.vid, found.node.pid))
+}
+
+// ---------------------------------------------------------------------------
+// subcommands
+// ---------------------------------------------------------------------------
+
+fn cmd_list() -> Result<()> {
+    let catalog = Catalog::load()?;
+    let nodes = hidraw::enumerate()?;
+    println!("{:<10} {:<6} {:<6} {:<28} {:<8} reports", "node", "vid", "pid", "model", "link");
+    for n in &nodes {
+        if n.vid != 0x24AE {
+            continue;
+        }
+        let has_ba = hidraw::descriptor_has_report(n, protocol::RID);
+        let profile = catalog.resolve(n.vid, n.pid);
+        let link = if (0x1200..=0x18FF).contains(&n.pid) {
+            "dongle"
+        } else {
+            "wired"
+        };
+        let reports: Vec<String> = hidraw::parse_vendor_reports(&n.descriptor)
+            .into_iter()
+            .map(|r| format!("{:02X}({}i/{}o)", r.id, r.in_bytes, r.out_bytes))
+            .collect();
+        println!(
+            "{:<10} {:04X}   {:04X}   {:<28} {:<8} {}{}",
+            n.path.display(),
+            n.vid,
+            n.pid,
+            profile.name,
+            link,
+            reports.join(" "),
+            if has_ba { "" } else { "  [no 0xBA]" }
+        );
+    }
+    Ok(())
+}
+
+fn cmd_info(dongle: bool, json: bool) -> Result<()> {
+    let (mut dev, name, vid, pid) = connect(dongle)?;
+    let fw = dev.firmware_version().ok();
+    let bat = dev.battery().ok();
+    let settings = dev.read_settings().ok();
+    if json {
+        let mut map = serde_json::Map::new();
+        map.insert("name".into(), serde_json::Value::String(name.clone()));
+        map.insert("vid".into(), serde_json::Value::from(vid));
+        map.insert("pid".into(), serde_json::Value::from(pid));
+        map.insert("link".into(), serde_json::Value::String(format!("{:?}", dev.link())));
+        map.insert("path".into(), serde_json::Value::String(dev.path()));
+        map.insert("fw_version".into(), serde_json::Value::String(opt_u32(fw)));
+        map.insert(
+            "battery".into(),
+            match bat {
+                Some((pct, state)) => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("pct".into(), serde_json::Value::from(pct));
+                    m.insert("state".into(), serde_json::Value::String(state.to_string()));
+                    serde_json::Value::Object(m)
+                }
+                None => serde_json::Value::Null,
+            },
+        );
+        if let Some(s) = settings {
+            map.insert("settings".into(), serde_json::to_value(s)?);
+        }
+        println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(map))?);
+        return Ok(());
+    }
+    println!("model    : {name}");
+    println!("vid:pid  : {vid:04X}:{pid:04X}");
+    println!("link     : {:?} ({})", dev.link(), dev.link().target());
+    println!("path     : {}", dev.path());
+    println!("fw ver   : {}", opt_u32(fw));
+    println!(
+        "battery  : {}",
+        match bat {
+            Some((pct, state)) => format!("{pct}% {state}"),
+            None => "n/a".into(),
+        }
+    );
+    if let Some(s) = settings {
+        println!("settings : {}", serde_json::to_string(&s)?);
+    }
+    Ok(())
+}
+
+fn cmd_get(dongle: bool, fields: &[String], json: bool) -> Result<()> {
+    let (mut dev, name, _vid, _pid) = connect(dongle)?;
+    let settings = dev.read_settings()?;
+    let selected: Vec<(&str, String)> = if fields.is_empty() {
+        all_fields(&settings)
+    } else {
+        let mut out = vec![];
+        for f in fields {
+            out.push((f.as_str(), field_get(&settings, f)?));
+        }
+        out
+    };
+    if json {
+        let mut map = serde_json::Map::new();
+        for (k, v) in &selected {
+            map.insert((*k).to_string(), serde_json::Value::String(v.clone()));
+        }
+        println!("{}", serde_json::to_string(&serde_json::Value::Object(map))?);
+        return Ok(());
+    }
+    println!("# {name}");
+    for (k, v) in selected {
+        println!("{:<20} {}", k, v);
+    }
+    Ok(())
+}
+
+fn cmd_set(dongle: bool, field: &str, value: &str) -> Result<()> {
+    let (mut dev, name, vid, pid) = connect(dongle)?;
+    let blocks = dev.read_blocks()?;
+    let mut settings = Settings::from_blocks(&blocks);
+    let before = field_get(&settings, field)?;
+    field_set(&mut settings, field, value)?;
+    let after = field_get(&settings, field)?;
+    let changed = dev.write_settings(&blocks, &settings)?;
+    // save to user config
+    let mut cfg = Config::load().unwrap_or_default();
+    {
+        let entry = cfg.device_mut(vid, pid);
+        entry.name = name.clone();
+        entry.settings = settings.clone();
+    }
+    let _ = cfg.save();
+    println!("{name}: {field} {before} -> {after} ({} block write(s), saved)", changed.len());
+    Ok(())
+}
+
+fn cmd_monitor(dongle: bool, interval: u64) -> Result<()> {
+    let (mut dev, name, _vid, _pid) = connect(dongle)?;
+    println!("monitoring {name} ({:?}) — Ctrl-C to stop", dev.link());
+    let mut last: Option<StatusReport> = None;
+    let mut ticks = 0u32;
+    loop {
+        if let Some(s) = dev.poll_status() {
+            if last.as_ref() != Some(&s) {
+                println!(
+                    "status: conn={} battery={}% stage={} polling={}Hz profile={}",
+                    if s.is_wired() { "wired" } else { "wireless" },
+                    s.battery_pct,
+                    s.active_stage,
+                    code_to_hz(s.polling_code).map(|h| h.to_string()).unwrap_or_else(|| format!("0x{:02X}", s.polling_code)),
+                    s.profile
+                );
+                last = Some(s);
+            }
+        }
+        ticks += 1;
+        if ticks % (interval.max(1) as u32) == 0 {
+            if let Ok((pct, state)) = dev.battery() {
+                println!("battery: {pct}% {state}");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn cmd_update(
+    package: Option<std::path::PathBuf>,
+    list: bool,
+    dir: Option<std::path::PathBuf>,
+    force: bool,
+    dongle: bool,
+) -> Result<()> {
+    if list {
+        let dirs: Vec<std::path::PathBuf> = match dir {
+            Some(d) => vec![d],
+            None => vec![
+                std::path::PathBuf::from("Update/Local"),
+                std::path::PathBuf::from("/usr/share/rapoo/firmware"),
+                std::path::PathBuf::from("/home/m1uryci0/Downloads/Rapoo/RapooGameDev/Update/Local"),
+            ],
+        };
+        let mut found = vec![];
+        for d in &dirs {
+            if d.is_dir() {
+                found.extend(firmware::find_packages(d)?);
+            }
+        }
+        if found.is_empty() {
+            println!("no firmware packages found in:");
+            for d in &dirs {
+                println!("  {}", d.display());
+            }
+            return Ok(());
+        }
+        for p in found {
+            match FirmwarePackage::parse(&p) {
+                Ok(pkg) => println!("{}", pkg.describe()),
+                Err(e) => println!("{}: ERROR {e}", p.display()),
+            }
+        }
+        return Ok(());
+    }
+
+    let package = package.context("provide a package zip (or --list to scan)")?;
+    let pkg = FirmwarePackage::parse(&package)?;
+    println!("package: {}", pkg.describe());
+
+    let (mut dev, _name, vid, pid) = connect(dongle)?;
+    let current = dev.firmware_version().ok();
+    println!("current firmware version: {}", opt_u32(current));
+
+    let mut cfg = Config::load().unwrap_or_default();
+    let known = cfg.devices.get(&Config::key(vid, pid)).and_then(|d| d.fw_version);
+    if !force && current.is_some() && known == current {
+        println!(
+            "already up to date (last flashed version {}); use --force to reflash",
+            opt_u32(known)
+        );
+        return Ok(());
+    }
+
+    firmware::flash(&mut dev, &pkg)?;
+    // re-connect after the device reboots into the new firmware
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let (mut dev2, _n2, _v2, _p2) = connect(dongle)?;
+    let new_ver = dev2.firmware_version().ok();
+    println!("firmware version after update: {}", opt_u32(new_ver));
+    if new_ver.is_some() {
+        let entry = cfg.device_mut(vid, pid);
+        entry.fw_version = new_ver;
+        let _ = cfg.save();
+    }
+    Ok(())
+}
+
+fn cmd_dump(dongle: bool, addr: &str, len: usize) -> Result<()> {
+    let addr = parse_u32(addr)?;
+    let (mut dev, _name, _vid, _pid) = connect(dongle)?;
+    let data = dev.read_region(addr, len)?;
+    for (i, chunk) in data.chunks(16).enumerate() {
+        let hexstr: Vec<String> = chunk.iter().map(|b| format!("{:02X}", b)).collect();
+        let ascii: String = chunk
+            .iter()
+            .map(|b| if b.is_ascii_graphic() || *b == b' ' { (*b as char).to_string() } else { ".".into() })
+            .collect();
+        println!("{:04X}  {:<48}  {}", addr + (i * 16) as u32, hexstr.join(" "), ascii);
+    }
+    Ok(())
+}
+
+fn cmd_config_show() -> Result<()> {
+    let path = Config::path().context("no config directory")?;
+    match Config::load() {
+        Ok(c) => println!("{}", serde_json::to_string_pretty(&c)?),
+        Err(_) => println!("(no config file at {})", path.display()),
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// field mapping
+// ---------------------------------------------------------------------------
+
+fn all_fields(s: &Settings) -> Vec<(&'static str, String)> {
+    let mut out = vec![];
+    for i in 0..crate::eeprom::STAGES {
+        out.push((
+            leak_field(&format!("dpi.{}", i + 1)),
+            s.dpi[i].to_string(),
+        ));
+        out.push((
+            leak_field(&format!("dpi.y.{}", i + 1)),
+            s.dpi_y[i].to_string(),
+        ));
+    }
+    out.push((leak_field("dpi.active"), s.active_stage.to_string()));
+    out.push((leak_field("polling.wireless"), s.polling_wireless.to_string()));
+    out.push((leak_field("polling.cable"), s.polling_wired.to_string()));
+    out.push((leak_field("scan"), s.scan_rate.to_string()));
+    out.push((leak_field("lod"), s.lod.to_string()));
+    out.push((leak_field("motion"), bool_str(s.motion_sync)));
+    out.push((leak_field("snap"), bool_str(s.straight_line)));
+    out.push((leak_field("ripple"), bool_str(s.corrugation)));
+    out.push((leak_field("glass"), bool_str(s.glass_mode)));
+    out.push((leak_field("angle"), s.sensor_angle.to_string()));
+    out.push((leak_field("debounce.press"), s.debounce_press.to_string()));
+    out.push((leak_field("debounce.release"), s.debounce_release.to_string()));
+    out.push((leak_field("sleep"), s.sleep_minutes.to_string()));
+    out
+}
+
+fn field_get(s: &Settings, name: &str) -> Result<String> {
+    match name {
+        "dpi.active" => Ok(s.active_stage.to_string()),
+        "polling.wireless" => Ok(s.polling_wireless.to_string()),
+        "polling.cable" => Ok(s.polling_wired.to_string()),
+        "scan" => Ok(s.scan_rate.to_string()),
+        "lod" => Ok(s.lod.to_string()),
+        "motion" => Ok(bool_str(s.motion_sync)),
+        "snap" => Ok(bool_str(s.straight_line)),
+        "ripple" => Ok(bool_str(s.corrugation)),
+        "glass" => Ok(bool_str(s.glass_mode)),
+        "angle" => Ok(s.sensor_angle.to_string()),
+        "debounce.press" => Ok(s.debounce_press.to_string()),
+        "debounce.release" => Ok(s.debounce_release.to_string()),
+        "sleep" => Ok(s.sleep_minutes.to_string()),
+        other => {
+            if let Some(stage) = other.strip_prefix("dpi.y.") {
+                let idx: usize = stage.parse().context("dpi.y.<1..7>")?;
+                if idx == 0 || idx > crate::eeprom::STAGES {
+                    bail!("dpi.y index out of range");
+                }
+                Ok(s.dpi_y[idx - 1].to_string())
+            } else if let Some(stage) = other.strip_prefix("dpi.") {
+                let idx: usize = stage.parse().context("dpi.<1..7>")?;
+                if idx == 0 || idx > crate::eeprom::STAGES {
+                    bail!("dpi index out of range (1..={})", crate::eeprom::STAGES);
+                }
+                Ok(s.dpi[idx - 1].to_string())
+            } else {
+                bail!(
+                    "unknown field '{other}' (try: dpi.1..dpi.7, dpi.y.1..dpi.y.7, dpi.active, \
+                     polling.wireless, polling.cable, scan, lod, motion, snap, ripple, glass, \
+                     angle, debounce.press, debounce.release, sleep)"
+                )
+            }
+        }
+    }
+}
+
+fn field_set(s: &mut Settings, name: &str, value: &str) -> Result<()> {
+    match name {
+        "dpi.active" => {
+            let v: u8 = value.parse().context("1..7")?;
+            if !(1..=7).contains(&v) {
+                bail!("dpi.active must be 1..7");
+            }
+            s.active_stage = v;
+        }
+        "polling.wireless" | "polling.cable" => {
+            let hz: u32 = value.parse().context("Hz value, e.g. 1000")?;
+            let code = hz_to_code(hz).context("not a known polling rate (125/250/500/1000/2000/4000/8000)")?;
+            let _ = code;
+            if name == "polling.wireless" {
+                s.polling_wireless = hz;
+            } else {
+                s.polling_wired = hz;
+            }
+        }
+        "scan" => {
+            // accepts an index 3..6 or a Hz value (1000/2000/4000/8000)
+            if let Ok(hz) = value.parse::<u32>() {
+                let map = [(1000u32, 3u8), (2000, 4), (4000, 5), (8000, 6)];
+                match map.iter().find(|(h, _)| *h == hz) {
+                    Some((_, idx)) => s.scan_rate = *idx,
+                    None => bail!("scan Hz must be 1000/2000/4000/8000"),
+                }
+            } else {
+                let idx: u8 = value.parse().context("scan index 3..6 or Hz 1000/2000/4000/8000")?;
+                if !(3..=6).contains(&idx) {
+                    bail!("scan index must be 3..6");
+                }
+                s.scan_rate = idx;
+            }
+        }
+        "lod" => {
+            let v: u8 = value.parse().context("level 0..11")?;
+            s.lod = v;
+        }
+        "motion" => s.motion_sync = parse_bool(value)?,
+        "snap" => s.straight_line = parse_bool(value)?,
+        "ripple" => s.corrugation = parse_bool(value)?,
+        "glass" => s.glass_mode = parse_bool(value)?,
+        "angle" => {
+            let v: i8 = value.parse().context("-128..127")?;
+            s.sensor_angle = v;
+        }
+        "debounce.press" | "debounce.release" => {
+            let ms: u8 = value.parse().context("ms from the debounce table")?;
+            if !DEBOUNCE_MS.contains(&ms) {
+                bail!("debounce must be one of {:?}", DEBOUNCE_MS);
+            }
+            if name == "debounce.press" {
+                s.debounce_press = ms;
+            } else {
+                s.debounce_release = ms;
+            }
+        }
+        "sleep" => {
+            let v: u8 = value.parse().context("minutes 1..60")?;
+            if v == 0 || v > 60 {
+                bail!("sleep must be 1..60 minutes");
+            }
+            s.sleep_minutes = v;
+        }
+        other => {
+            if let Some(stage) = other.strip_prefix("dpi.y.") {
+                let idx: usize = stage.parse().context("dpi.y.<1..7>")?;
+                if idx == 0 || idx > crate::eeprom::STAGES {
+                    bail!("dpi.y index out of range");
+                }
+                let v: u16 = value.parse().context("DPI value")?;
+                s.dpi_y[idx - 1] = v;
+            } else if let Some(stage) = other.strip_prefix("dpi.") {
+                let idx: usize = stage.parse().context("dpi.<1..7>")?;
+                if idx == 0 || idx > crate::eeprom::STAGES {
+                    bail!("dpi index out of range");
+                }
+                let v: u16 = value.parse().context("DPI value")?;
+                s.dpi[idx - 1] = v;
+                s.dpi_y[idx - 1] = v; // keep X/Y in sync unless dpi.y.N is set
+            } else {
+                bail!("unknown field '{other}'");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_bool(v: &str) -> Result<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Ok(true),
+        "0" | "off" | "false" | "no" => Ok(false),
+        _ => bail!("expected on/off/true/false/1/0, got '{v}'"),
+    }
+}
+
+fn bool_str(b: bool) -> String {
+    if b {
+        "on".into()
+    } else {
+        "off".into()
+    }
+}
+
+fn opt_u32(v: Option<u32>) -> String {
+    v.map(|v| v.to_string()).unwrap_or_else(|| "n/a".into())
+}
+
+fn parse_u32(s: &str) -> Result<u32> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Ok(u32::from_str_radix(hex, 16)?)
+    } else {
+        Ok(s.parse()?)
+    }
+}
+
+/// Leaky helper: turn a formatted String into a `&'static str` for the
+/// field table (fields are fixed names, so leaking is fine here).
+fn leak_field(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+// Link is used by cmd_info via dev.link(); keep the import meaningful.
+#[allow(dead_code)]
+fn _link_ref(_l: Link) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bool_values() {
+        assert!(parse_bool("on").unwrap());
+        assert!(!parse_bool("off").unwrap());
+        assert!(parse_bool("TRUE").unwrap());
+        assert!(parse_bool("0").is_err() == false);
+    }
+
+    #[test]
+    fn parse_u32_hex_and_dec() {
+        assert_eq!(parse_u32("0x600").unwrap(), 0x600);
+        assert_eq!(parse_u32("1536").unwrap(), 1536);
+        assert!(parse_u32("zz").is_err());
+    }
+
+    #[test]
+    fn field_get_set_roundtrip() {
+        let mut s = Settings::default();
+        s.dpi[0] = 800;
+        s.dpi_y[0] = 800;
+        field_set(&mut s, "dpi.1", "1600").unwrap();
+        assert_eq!(s.dpi[0], 1600);
+        assert_eq!(field_get(&s, "dpi.1").unwrap(), "1600");
+        field_set(&mut s, "dpi.y.1", "400").unwrap();
+        assert_eq!(field_get(&s, "dpi.y.1").unwrap(), "400");
+        field_set(&mut s, "polling.wireless", "4000").unwrap();
+        assert_eq!(s.polling_wireless, 4000);
+        field_set(&mut s, "scan", "8000").unwrap();
+        assert_eq!(s.scan_rate, 6);
+        field_set(&mut s, "motion", "off").unwrap();
+        assert!(!s.motion_sync);
+        field_set(&mut s, "sleep", "15").unwrap();
+        assert_eq!(s.sleep_minutes, 15);
+    }
+
+    #[test]
+    fn field_errors() {
+        let mut s = Settings::default();
+        assert!(field_set(&mut s, "dpi.8", "400").is_err());
+        assert!(field_set(&mut s, "nope", "1").is_err());
+        assert!(field_set(&mut s, "sleep", "0").is_err());
+        assert!(field_set(&mut s, "debounce.press", "3").is_err()); // 3 not in table
+    }
+}

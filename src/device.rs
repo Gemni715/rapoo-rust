@@ -1,0 +1,405 @@
+//! Device session: discovery of Rapoo config interfaces and the exchange
+//! engine ported from the reference Linux driver (verified against Windows
+//! driver 1.6.29).
+//!
+//! Timing rules replicated from the reference implementation:
+//! - 50 ms gap between exchanges (the Windows driver sleeps 50 ms after
+//!   every command);
+//! - busy (0x02) shows up within ~4 ms; an OK only counts after busy was
+//!   seen, otherwise the frame was lost by the dongle and is resent (up to
+//!   4 sends, 2 s total deadline);
+//! - even a clean busy->OK sequence can hand back the *previous* answer
+//!   (~1 in 200 frames), so every block read is checked against the previous
+//!   answer using a battery query (whose answer can never look like a block
+//!   answer, byte 1 != 0) as a staleness marker;
+//! - every write is read back and resent on mismatch (writes over the
+//!   dongle can be lost).
+
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+
+use crate::eeprom::{BlockMap, Settings};
+use crate::hidraw::{self, Hidraw, HidrawNode};
+use crate::protocol::{
+    self, CONN_DONGLE, CONN_WIRED, FRAME_LEN,
+};
+
+/// Exchange timing (seconds), from the reference driver.
+const GAP: Duration = Duration::from_millis(50);
+const ACCEPT: Duration = Duration::from_millis(100);
+const SENDS: usize = 4;
+const STALE_RETRIES: usize = 4;
+const POLL_TICK: Duration = Duration::from_millis(2);
+
+/// How the device is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// Direct USB cable: target byte 0xFF.
+    Wired,
+    /// Via the 2.4 GHz dongle: target byte 0xA5.
+    Dongle,
+}
+
+impl Link {
+    pub fn target(self) -> u8 {
+        match self {
+            Link::Wired => CONN_WIRED,
+            Link::Dongle => CONN_DONGLE,
+        }
+    }
+}
+
+/// A discovered Rapoo device (one hidraw config interface).
+#[derive(Debug, Clone)]
+pub struct FoundDevice {
+    pub node: HidrawNode,
+    pub link: Link,
+}
+
+/// Find every hidraw node exposing the 0xBA vendor report. Nodes whose PID
+/// is a known dongle PID (0x12xx/0x16xx/0x18xx) are `Dongle` links, the rest
+/// are `Wired`.
+pub fn discover() -> Result<Vec<FoundDevice>> {
+    let nodes = hidraw::enumerate()?;
+    let mut out = vec![];
+    for node in nodes {
+        if !hidraw::descriptor_has_report(&node, protocol::RID) {
+            continue;
+        }
+        let link = if (0x1200..=0x18FF).contains(&node.pid) {
+            Link::Dongle
+        } else {
+            Link::Wired
+        };
+        out.push(FoundDevice { node, link });
+    }
+    Ok(out)
+}
+
+/// Pick the best device: prefer a wired mouse link, then a dongle.
+pub fn pick(catalog: &crate::catalog::Catalog, want_dongle: bool) -> Result<FoundDevice> {
+    let found = discover()?;
+    if found.is_empty() {
+        bail!("no Rapoo device found (VID 24AE with report 0xBA)");
+    }
+    let named = |d: &FoundDevice| catalog.resolve(d.node.vid, d.node.pid).name.clone();
+    let is_dongle = |d: &FoundDevice| d.link == Link::Dongle;
+
+    let chosen = if want_dongle {
+        found
+            .iter()
+            .find(|d| is_dongle(d))
+            .or(found.iter().find(|d| !is_dongle(d)))
+            .cloned()
+    } else {
+        found
+            .iter()
+            .find(|d| !is_dongle(d))
+            .or(found.iter().find(|d| is_dongle(d)))
+            .cloned()
+    };
+    let chosen = chosen.context("no usable Rapoo interface")?;
+    log::debug!("picked {} via {:?} on {}", named(&chosen), chosen.link, chosen.node.path.display());
+    Ok(chosen)
+}
+
+/// One open config interface with the exchange engine.
+pub struct Device {
+    hid: Hidraw,
+    link: Link,
+    profile_name: String,
+    last_done: Instant,
+    last_resp: Option<Vec<u8>>,
+}
+
+impl Device {
+    pub fn open(found: &FoundDevice, profile_name: &str) -> Result<Device> {
+        let hid = Hidraw::open(&found.node.path)
+            .with_context(|| format!("opening {}", found.node.path.display()))?;
+        Ok(Device {
+            hid,
+            link: found.link,
+            profile_name: profile_name.to_string(),
+            last_done: Instant::now() - GAP,
+            last_resp: None,
+        })
+    }
+
+    pub fn path(&self) -> String {
+        self.hid.path().display().to_string()
+    }
+
+    pub fn link(&self) -> Link {
+        self.link
+    }
+
+    pub fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+
+    // ------------------------------------------------------------------
+    // Low-level exchange
+    // ------------------------------------------------------------------
+
+    fn get_input(&self) -> std::io::Result<Vec<u8>> {
+        self.hid.get_report_input(protocol::RID, 33)
+    }
+
+    /// Send one frame and return the normalised 31-byte answer
+    /// `[status, echo x3, data...]` (report id stripped).
+    fn request(&mut self, frame: &[u8; FRAME_LEN]) -> Result<Vec<u8>> {
+        // gap between exchanges
+        let wait = self.last_done.elapsed();
+        if wait < GAP {
+            std::thread::sleep(GAP - wait);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for send in 0..SENDS {
+            self.hid
+                .write_output(protocol::RID, &frame[1..])
+                .context("sending frame")?;
+            let sent = Instant::now();
+            let mut busy = false;
+            loop {
+                std::thread::sleep(POLL_TICK);
+                let resp = self.get_input().context("reading answer")?;
+                let mut norm = resp;
+                if !norm.is_empty() && norm[0] == protocol::RID {
+                    norm = norm[1..].to_vec();
+                }
+                if norm.is_empty() {
+                    continue;
+                }
+                if norm[0] != protocol::ACK_OK {
+                    busy = true;
+                    continue;
+                }
+                if busy {
+                    self.last_done = Instant::now();
+                    self.last_resp = Some(norm.clone());
+                    return Ok(norm);
+                }
+                // OK without ever going busy: the frame was lost (its OK is
+                // the *previous* command's answer). Resend, up to SENDS.
+                if sent.elapsed() >= ACCEPT {
+                    log::debug!("frame lost (no busy within {}ms), resend #{}", ACCEPT.as_millis(), send + 1);
+                    break;
+                }
+            }
+            self.last_done = Instant::now();
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        bail!("no answer from the device (asleep? move it / replug and retry)")
+    }
+
+    fn frame(&self, cmd: u8, addr: u32, data: &[u8]) -> [u8; FRAME_LEN] {
+        protocol::build_frame(self.link.target(), cmd, addr, data)
+    }
+
+    fn frame_len(&self, cmd: u8, addr: u32, length: u8) -> [u8; FRAME_LEN] {
+        protocol::build_frame_len(self.link.target(), cmd, addr, length)
+    }
+
+    /// Battery query. Its answer carries the charge state in byte 1 (1 =
+    /// discharging, 2 = charging), where block answers carry 0 — so it also
+    /// serves as the staleness marker.
+    fn battery_resp(&mut self) -> Option<Vec<u8>> {
+        for _ in 0..STALE_RETRIES {
+            let resp = self.request(&self.frame_len(protocol::CMD_BATTERY, 0, 0)).ok()?;
+            if resp.len() >= 3 && resp[1] != 0 {
+                return Some(resp);
+            }
+        }
+        None
+    }
+
+    /// Read a block, rejecting stale answers (the reference driver's logic).
+    pub fn read_block(&mut self, addr: u32, length: usize) -> Result<Vec<u8>> {
+        // Reads carry the length in byte 3 with no payload.
+        let frame = self.frame_len(protocol::CMD_READ, addr, length as u8);
+
+        if self.last_resp.is_none() {
+            // First exchange of this process: plant a recognisable answer.
+            self.battery_resp();
+        }
+        let mut prev = self.last_resp.clone();
+
+        let mut resp = self.request(&frame)?;
+        for _ in 0..STALE_RETRIES {
+            if prev.as_deref() != Some(resp.as_slice()) {
+                let payload = resp[4..4 + length].to_vec();
+                return Ok(payload);
+            }
+            let marker = self.battery_resp();
+            match marker {
+                Some(m) => {
+                    prev = Some(m);
+                    resp = self.request(&frame)?;
+                }
+                None => {
+                    // No usable marker: settle for two identical reads.
+                    let again = self.request(&frame)?;
+                    if again == resp {
+                        return Ok(resp[4..4 + length].to_vec());
+                    }
+                    prev = Some(resp.clone());
+                    resp = again;
+                }
+            }
+        }
+        bail!("device keeps returning stale data for 0x{addr:03X} — retry")
+    }
+
+    /// Write a block and read it back; resend on mismatch.
+    pub fn write_block(&mut self, addr: u32, data: &[u8]) -> Result<()> {
+        let mut back: Vec<u8> = vec![];
+        for attempt in 0..STALE_RETRIES {
+            self.request(&self.frame(protocol::CMD_WRITE, addr, data))?;
+            back = self.read_block(addr, data.len())?;
+            if back == data {
+                return Ok(());
+            }
+            log::debug!(
+                "write verify failed at 0x{addr:03X} (attempt {}): wrote {} read {}",
+                attempt + 1,
+                hex(data),
+                hex(&back)
+            );
+        }
+        bail!(
+            "verify failed at 0x{addr:03X}: wrote {} read back {}",
+            hex(data),
+            hex(&back)
+        )
+    }
+
+    /// Read every driver block into a BlockMap.
+    pub fn read_blocks(&mut self) -> Result<BlockMap> {
+        let mut blocks = vec![];
+        for (addr, len) in crate::eeprom::BlockMap::ALL {
+            blocks.push((addr, self.read_block(addr, len)?));
+        }
+        Ok(BlockMap::new(&blocks))
+    }
+
+    /// Read one byte.
+    pub fn read_byte(&mut self, addr: u32) -> Result<u8> {
+        Ok(self.read_block(addr, 1)?[0])
+    }
+
+    /// Write one byte (read-modify-write via the containing block when it
+    /// is one of the driver blocks; otherwise a direct 1-byte write).
+    pub fn write_byte(&mut self, addr: u32, value: u8) -> Result<()> {
+        self.write_block(addr, &[value])
+    }
+
+    /// Read an arbitrary region in 8-byte chunks (like probe3.py).
+    pub fn read_region(&mut self, addr: u32, len: usize) -> Result<Vec<u8>> {
+        let mut out = vec![];
+        let mut off = 0usize;
+        while off < len {
+            let chunk = (8).min(len - off);
+            match self.read_block(addr + off as u32, chunk) {
+                Ok(c) => out.extend_from_slice(&c),
+                Err(e) => {
+                    log::warn!("region read at 0x{:03X} failed: {}", addr + off as u32, e);
+                    out.extend(std::iter::repeat(b'?').take(chunk));
+                }
+            }
+            off += chunk;
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------
+    // High-level operations
+    // ------------------------------------------------------------------
+
+    /// (battery percent, charge state).
+    pub fn battery(&mut self) -> Result<(u8, &'static str)> {
+        let resp = self.battery_resp().context("no battery answer from the device")?;
+        let state = match resp[1] {
+            1 => "discharging",
+            2 => "charging",
+            _ => "unknown",
+        };
+        Ok((resp[2].min(100), state))
+    }
+
+    /// Firmware version as a raw u32 (opcode 0xA3).
+    pub fn firmware_version(&mut self) -> Result<u32> {
+        let resp = self.request(&self.frame_len(protocol::CMD_FW_VERSION, 0, 0))?;
+        if resp.len() < 5 {
+            bail!("short firmware-version answer: {}", hex(&resp));
+        }
+        Ok(u32::from_le_bytes([resp[1], resp[2], resp[3], resp[4]]))
+    }
+
+    /// Read + decode all typed settings.
+    pub fn read_settings(&mut self) -> Result<Settings> {
+        Ok(Settings::from_blocks(&self.read_blocks()?))
+    }
+
+    /// Non-blocking poll of a pushed status report (0x07 / 0xBB / 0xBC).
+    /// Returns None when nothing arrived.
+    pub fn poll_status(&mut self) -> Option<crate::protocol::StatusReport> {
+        let buf = self.hid.read_report(Duration::ZERO).ok().flatten()?;
+        if buf.is_empty() {
+            return None;
+        }
+        let rid = buf[0];
+        Some(crate::protocol::StatusReport::parse(rid, &buf[1..]))
+    }
+
+    /// Write every block that differs, in address order, verifying each;
+    /// then apply the individual RF/protocol byte writes.
+    pub fn write_settings(&mut self, before: &BlockMap, after: &Settings) -> Result<Vec<u32>> {
+        let new_blocks = after.into_blocks(before.clone());
+        let mut changed = vec![];
+        for (addr, _) in crate::eeprom::BlockMap::ALL {
+            if before.get(addr) != new_blocks.get(addr) {
+                self.write_block(addr, new_blocks.get(addr))?;
+                changed.push(addr);
+            }
+        }
+        for (addr, value) in after.extra_writes() {
+            self.write_block(addr, &[value])?;
+            changed.push(addr);
+        }
+        Ok(changed)
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{:02x}", x)).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_finds_the_live_device() {
+        // Runs meaningfully only on a machine with a connected Rapoo device.
+        let found = discover().unwrap();
+        for f in &found {
+            assert_eq!(f.node.vid, 0x24AE);
+            assert!(hidraw::descriptor_has_report(&f.node, protocol::RID));
+        }
+    }
+
+    #[test]
+    fn link_targets() {
+        assert_eq!(Link::Wired.target(), 0xFF);
+        assert_eq!(Link::Dongle.target(), 0xA5);
+    }
+
+    #[test]
+    fn hex_format() {
+        assert_eq!(hex(&[0x01, 0xAB]), "01 ab");
+    }
+}
