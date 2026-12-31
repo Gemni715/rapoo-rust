@@ -1,0 +1,6 @@
+# Rapoo gaming devices (mouse/keyboard + 2.4 GHz dongle), vendor id 24AE.
+#
+# Grant the active desktop session access to the HID raw nodes and the USB
+# interfaces via uaccess ACLs — no global mode changes, no extra groups.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="24ae", TAG+="uaccess"
+SUBSYSTEM=="usb",    ATTRS{idVendor}=="24ae", TAG+="uaccess"
