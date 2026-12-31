@@ -60,7 +60,9 @@ pub const LEN_DPI_Y: usize = 16;
 /// 730 = DC switch, 732..738 = per-polling-slot sensor presets.
 pub const OFF_RF_STRENGTHEN: u32 = 728;
 pub const OFF_LOW_BATTERY_LIGHT: u32 = 729;
+#[allow(dead_code)] // offsets documented from the driver; not yet exposed.
 pub const OFF_DC_SWITCH: u32 = 730;
+#[allow(dead_code)]
 pub const OFF_SENSOR_PRESETS: u32 = 732;
 
 /// Communication protocol — GLOBAL offset 96 (0x60): 0 = Turbo, 2 = Initial.
@@ -157,7 +159,7 @@ impl Settings {
 
     /// Encode settings back into the driver blocks, preserving every byte
     /// whose meaning is unconfirmed (read-modify-write semantics).
-    pub fn into_blocks(&self, base: BlockMap) -> BlockMap {
+    pub fn into_blocks(self, base: BlockMap) -> BlockMap {
         let mut blocks = base;
 
         // PERF: preserve [1] and [3], set polling bytes.
@@ -171,14 +173,12 @@ impl Settings {
         blocks.get_mut(ADDR_SENSOR)[1] = u8::from(self.motion_sync);
 
         // DPI X list.
-        for i in 0..STAGES {
-            let v = self.dpi[i].to_le_bytes();
-            blocks.get_mut(ADDR_DPI_X)[i * 2..i * 2 + 2].copy_from_slice(&v);
+        for (i, v) in self.dpi.iter().enumerate() {
+            blocks.get_mut(ADDR_DPI_X)[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
         }
         // DPI Y list.
-        for i in 0..STAGES {
-            let v = self.dpi_y[i].to_le_bytes();
-            blocks.get_mut(ADDR_DPI_Y)[i * 2..i * 2 + 2].copy_from_slice(&v);
+        for (i, v) in self.dpi_y.iter().enumerate() {
+            blocks.get_mut(ADDR_DPI_Y)[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
         }
 
         // Active stage (0-based), preserve [1..3].
@@ -298,10 +298,17 @@ impl BlockMap {
         }
     }
 
+    #[allow(dead_code)] // kept for block-validation API completeness.
     pub fn contains(&self, addr: u32) -> bool {
         matches!(
             addr,
-            ADDR_PERF | ADDR_SENSOR | ADDR_DPI_X | ADDR_DPI_CUR | ADDR_TIMING | ADDR_ANGLE | ADDR_DPI_Y
+            ADDR_PERF
+                | ADDR_SENSOR
+                | ADDR_DPI_X
+                | ADDR_DPI_CUR
+                | ADDR_TIMING
+                | ADDR_ANGLE
+                | ADDR_DPI_Y
         )
     }
 }
@@ -339,7 +346,10 @@ mod tests {
             (ADDR_ANGLE, vec![0x00, 0x00, 0x00, 0x00]),
             (
                 ADDR_DPI_Y,
-                vec![0x90, 0x01, 0x90, 0x01, 0x90, 0x01, 0x90, 0x01, 0x90, 0x01, 0x90, 0x01, 0x00, 0x00, 0x00, 0x00],
+                vec![
+                    0x90, 0x01, 0x90, 0x01, 0x90, 0x01, 0x90, 0x01, 0x90, 0x01, 0x90, 0x01, 0x00,
+                    0x00, 0x00, 0x00,
+                ],
             ),
         ];
         BlockMap::new(&blocks)
@@ -375,7 +385,10 @@ mod tests {
         assert_eq!(out.get(ADDR_PERF)[3], 0x00);
         // changed values
         assert_eq!(out.get(ADDR_PERF)[0], 0x01); // 1000 Hz
-        assert_eq!(u16::from_le_bytes([out.get(ADDR_DPI_X)[0], out.get(ADDR_DPI_X)[1]]), 800);
+        assert_eq!(
+            u16::from_le_bytes([out.get(ADDR_DPI_X)[0], out.get(ADDR_DPI_X)[1]]),
+            800
+        );
         assert_eq!(out.get(ADDR_SENSOR)[1], 0);
         // disable flags: straight_line off -> bit0 set
         assert_eq!(out.get(ADDR_TIMING)[3] & 0x01, 0x01);

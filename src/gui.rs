@@ -6,9 +6,9 @@ use eframe::egui;
 
 use crate::catalog::{Catalog, DeviceProfile};
 use crate::device::{self, Device, Link};
-use crate::eeprom::{Settings, BlockMap, DEBOUNCE_MS, STAGES};
+use crate::eeprom::{BlockMap, Settings, DEBOUNCE_MS, STAGES};
 use crate::firmware::{self, FirmwarePackage};
-use crate::protocol::{code_to_hz, POLL_RATES, StatusReport};
+use crate::protocol::{code_to_hz, StatusReport, POLL_RATES};
 
 /// Pages of the app, mirroring the original tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +136,9 @@ impl RapooApp {
 
     /// Re-read blocks, settings, battery and firmware version.
     fn refresh(&mut self) {
-        let Some(dev) = self.device.as_mut() else { return };
+        let Some(dev) = self.device.as_mut() else {
+            return;
+        };
         match dev.read_blocks() {
             Ok(blocks) => {
                 self.settings = Settings::from_blocks(&blocks);
@@ -262,8 +264,14 @@ impl RapooApp {
                         "connection: {}",
                         if s.is_wired() { "wired" } else { "wireless" }
                     ));
-                    ui.monospace(format!("battery   : {}% (valid={})", s.battery_pct, s.battery_valid));
-                    ui.monospace(format!("dpi stage : {} ({}x{})", s.active_stage, s.dpi_x, s.dpi_y));
+                    ui.monospace(format!(
+                        "battery   : {}% (valid={})",
+                        s.battery_pct, s.battery_valid
+                    ));
+                    ui.monospace(format!(
+                        "dpi stage : {} ({}x{})",
+                        s.active_stage, s.dpi_x, s.dpi_y
+                    ));
                     ui.monospace(format!(
                         "polling   : {}",
                         code_to_hz(s.polling_code)
@@ -271,7 +279,10 @@ impl RapooApp {
                             .unwrap_or_else(|| format!("raw 0x{:02x}", s.polling_code))
                     ));
                     ui.monospace(format!("profile   : {}", s.profile));
-                    ui.monospace(format!("rf        : connected={} rssi={}", s.rf_connected, s.rf_rssi));
+                    ui.monospace(format!(
+                        "rf        : connected={} rssi={}",
+                        s.rf_connected, s.rf_rssi
+                    ));
                 }
                 None => {
                     ui.label(
@@ -372,11 +383,22 @@ impl RapooApp {
                     .selected_text(format!("{}", active))
                     .show_ui(ui, |ui| {
                         for i in 1..=STAGES as u8 {
-                            if ui.selectable_value(&mut active, i, format!("{}", i)).clicked() {
+                            if ui
+                                .selectable_value(&mut active, i, format!("{}", i))
+                                .clicked()
+                            {
                                 changed = true;
                             }
                         }
                     });
+                let factory = self.profile.factory_dpi();
+                if !factory.is_empty() && ui.button("Load factory DPI").clicked() {
+                    for (i, (x, y, _en)) in factory.iter().enumerate().take(STAGES) {
+                        dpi[i] = *x as u16;
+                        dpi_y[i] = *y as u16;
+                    }
+                    changed = true;
+                }
             });
             if changed {
                 self.settings.dpi = dpi;
@@ -410,7 +432,10 @@ impl RapooApp {
                     .selected_text(format!("{}", pw))
                     .show_ui(ui, |ui| {
                         for h in &rates {
-                            if ui.selectable_value(&mut pw, *h, format!("{} Hz", h)).clicked() {
+                            if ui
+                                .selectable_value(&mut pw, *h, format!("{} Hz", h))
+                                .clicked()
+                            {
                                 changed = true;
                             }
                         }
@@ -422,7 +447,10 @@ impl RapooApp {
                     .selected_text(format!("{}", pc))
                     .show_ui(ui, |ui| {
                         for h in &rates {
-                            if ui.selectable_value(&mut pc, *h, format!("{} Hz", h)).clicked() {
+                            if ui
+                                .selectable_value(&mut pc, *h, format!("{} Hz", h))
+                                .clicked()
+                            {
                                 changed = true;
                             }
                         }
@@ -436,7 +464,10 @@ impl RapooApp {
                 .selected_text(scan_rate_label(sr))
                 .show_ui(ui, |ui| {
                     for i in 3..=6u8 {
-                        if ui.selectable_value(&mut sr, i, scan_rate_label(i)).clicked() {
+                        if ui
+                            .selectable_value(&mut sr, i, scan_rate_label(i))
+                            .clicked()
+                        {
                             changed = true;
                         }
                     }
@@ -446,13 +477,20 @@ impl RapooApp {
             ui.strong("Lift-off distance");
             let mut lod = self.settings.lod;
             if lod_options.is_empty() {
-                ui.add(egui::DragValue::new(&mut lod).range(0..=11).prefix("level "));
+                ui.add(
+                    egui::DragValue::new(&mut lod)
+                        .range(0..=11)
+                        .prefix("level "),
+                );
             } else {
                 egui::ComboBox::from_id_salt("lod")
                     .selected_text(lod_label(&lod_options, lod))
                     .show_ui(ui, |ui| {
                         for (i, name) in lod_options.iter().enumerate() {
-                            if ui.selectable_value(&mut lod, i as u8 + 1, name.clone()).clicked() {
+                            if ui
+                                .selectable_value(&mut lod, i as u8 + 1, name.clone())
+                                .clicked()
+                            {
                                 changed = true;
                             }
                         }
@@ -481,7 +519,10 @@ impl RapooApp {
             ui.horizontal(|ui| {
                 ui.label("Sensor angle");
                 let mut ang = self.settings.sensor_angle;
-                if ui.add(egui::Slider::new(&mut ang, -30..=30).suffix("°")).changed() {
+                if ui
+                    .add(egui::Slider::new(&mut ang, -30..=30).suffix("°"))
+                    .changed()
+                {
                     self.settings.sensor_angle = ang;
                 }
             });
@@ -509,7 +550,10 @@ impl RapooApp {
                     .selected_text(format!("{} ms", press))
                     .show_ui(ui, |ui| {
                         for ms in DEBOUNCE_MS {
-                            if ui.selectable_value(&mut press, ms, format!("{} ms", ms)).clicked() {
+                            if ui
+                                .selectable_value(&mut press, ms, format!("{} ms", ms))
+                                .clicked()
+                            {
                                 changed = true;
                             }
                         }
@@ -521,7 +565,10 @@ impl RapooApp {
                     .selected_text(format!("{} ms", release))
                     .show_ui(ui, |ui| {
                         for ms in DEBOUNCE_MS {
-                            if ui.selectable_value(&mut release, ms, format!("{} ms", ms)).clicked() {
+                            if ui
+                                .selectable_value(&mut release, ms, format!("{} ms", ms))
+                                .clicked()
+                            {
                                 changed = true;
                             }
                         }
@@ -530,7 +577,10 @@ impl RapooApp {
             ui.add_space(6.0);
             ui.strong("Sleep");
             let mut sleep = self.settings.sleep_minutes;
-            if ui.add(egui::Slider::new(&mut sleep, 1..=60).suffix(" min")).changed() {
+            if ui
+                .add(egui::Slider::new(&mut sleep, 1..=60).suffix(" min"))
+                .changed()
+            {
                 self.settings.sleep_minutes = sleep;
             }
             if changed {
@@ -548,11 +598,34 @@ impl RapooApp {
             ui.monospace(format!("name    : {}", self.profile.name));
             ui.monospace(format!("vid:pid : {:04x}:{:04x}", self.vid, self.pid));
             ui.monospace(format!("pids    : {}", pids_hex(&self.profile)));
-            ui.monospace(format!("wired   : {}", yes_no(self.profile.is_wired_pid(self.pid))));
-            ui.monospace(format!("dongle  : {}", yes_no(self.profile.is_dongle_pid(self.pid))));
+            ui.monospace(format!(
+                "wired   : {}",
+                yes_no(self.profile.is_wired_pid(self.pid))
+            ));
+            ui.monospace(format!(
+                "dongle  : {}",
+                yes_no(self.profile.is_dongle_pid(self.pid))
+            ));
             ui.monospace(format!("hsdm    : {}", yes_no(self.profile.is_hsdm())));
-            ui.monospace(format!("wireless: {}", yes_no(self.profile.features_wireless())));
-            ui.monospace(format!("config v: {}", option_u64(self.profile.config_version)));
+            ui.monospace(format!(
+                "wireless: {}",
+                yes_no(self.profile.features_wireless())
+            ));
+            ui.monospace(format!("keyboard: {}", yes_no(self.profile.is_keyboard())));
+            ui.monospace(format!("dpi     : {}", yes_no(self.profile.has_dpi())));
+            ui.monospace(format!("4K      : {}", yes_no(self.profile.is_4k())));
+            ui.monospace(format!("pair    : {}", yes_no(self.profile.has_pair())));
+            ui.monospace(format!("oled    : {}", yes_no(self.profile.has_oled())));
+            ui.monospace(format!("light   : {}", yes_no(self.profile.has_light())));
+            ui.monospace(format!("macro   : {}", yes_no(self.profile.has_macro())));
+            ui.monospace(format!(
+                "devtype : {}",
+                option_u32(self.profile.device_type())
+            ));
+            ui.monospace(format!(
+                "config v: {}",
+                option_u64(self.profile.config_version)
+            ));
         });
         ui.add_space(6.0);
         ui.group(|ui| {
@@ -599,7 +672,10 @@ impl RapooApp {
                         Err(e) => self.error = Some(format!("package: {e}")),
                     }
                 }
-                if ui.add_enabled(can_flash, egui::Button::new("Flash")).clicked() {
+                if ui
+                    .add_enabled(can_flash, egui::Button::new("Flash"))
+                    .clicked()
+                {
                     if let (Some(pkg), Some(dev)) = (pkg, self.device.as_mut()) {
                         self.busy = true;
                         let res = firmware::flash(dev, &pkg);
@@ -651,7 +727,10 @@ impl RapooApp {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{:02x}", x))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn yes_no(b: bool) -> &'static str {
@@ -663,6 +742,10 @@ fn yes_no(b: bool) -> &'static str {
 }
 
 fn option_u64(v: Option<u64>) -> String {
+    v.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+}
+
+fn option_u32(v: Option<u32>) -> String {
     v.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
 }
 
@@ -699,7 +782,11 @@ pub fn run() -> eframe::Result {
             .with_title("Rapoo"),
         ..Default::default()
     };
-    eframe::run_native("Rapoo", native_options, Box::new(|_cc| Ok(Box::new(RapooApp::new()))))
+    eframe::run_native(
+        "Rapoo",
+        native_options,
+        Box::new(|_cc| Ok(Box::new(RapooApp::new()))),
+    )
 }
 
 impl DeviceProfile {

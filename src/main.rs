@@ -152,7 +152,10 @@ fn connect(dongle: bool) -> Result<(Device, String, u16, u16)> {
 fn cmd_list() -> Result<()> {
     let catalog = Catalog::load()?;
     let nodes = hidraw::enumerate()?;
-    println!("{:<10} {:<6} {:<6} {:<28} {:<8} reports", "node", "vid", "pid", "model", "link");
+    println!(
+        "{:<10} {:<6} {:<6} {:<28} {:<8} reports",
+        "node", "vid", "pid", "model", "link"
+    );
     for n in &nodes {
         if n.vid != 0x24AE {
             continue;
@@ -192,7 +195,10 @@ fn cmd_info(dongle: bool, json: bool) -> Result<()> {
         map.insert("name".into(), serde_json::Value::String(name.clone()));
         map.insert("vid".into(), serde_json::Value::from(vid));
         map.insert("pid".into(), serde_json::Value::from(pid));
-        map.insert("link".into(), serde_json::Value::String(format!("{:?}", dev.link())));
+        map.insert(
+            "link".into(),
+            serde_json::Value::String(format!("{:?}", dev.link())),
+        );
         map.insert("path".into(), serde_json::Value::String(dev.path()));
         map.insert("fw_version".into(), serde_json::Value::String(opt_u32(fw)));
         map.insert(
@@ -210,7 +216,10 @@ fn cmd_info(dongle: bool, json: bool) -> Result<()> {
         if let Some(s) = settings {
             map.insert("settings".into(), serde_json::to_value(s)?);
         }
-        println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(map))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::Value::Object(map))?
+        );
         return Ok(());
     }
     println!("model    : {name}");
@@ -248,7 +257,10 @@ fn cmd_get(dongle: bool, fields: &[String], json: bool) -> Result<()> {
         for (k, v) in &selected {
             map.insert((*k).to_string(), serde_json::Value::String(v.clone()));
         }
-        println!("{}", serde_json::to_string(&serde_json::Value::Object(map))?);
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::Value::Object(map))?
+        );
         return Ok(());
     }
     println!("# {name}");
@@ -274,7 +286,10 @@ fn cmd_set(dongle: bool, field: &str, value: &str) -> Result<()> {
         entry.settings = settings.clone();
     }
     let _ = cfg.save();
-    println!("{name}: {field} {before} -> {after} ({} block write(s), saved)", changed.len());
+    println!(
+        "{name}: {field} {before} -> {after} ({} block write(s), saved)",
+        changed.len()
+    );
     Ok(())
 }
 
@@ -291,14 +306,16 @@ fn cmd_monitor(dongle: bool, interval: u64) -> Result<()> {
                     if s.is_wired() { "wired" } else { "wireless" },
                     s.battery_pct,
                     s.active_stage,
-                    code_to_hz(s.polling_code).map(|h| h.to_string()).unwrap_or_else(|| format!("0x{:02X}", s.polling_code)),
+                    code_to_hz(s.polling_code)
+                        .map(|h| h.to_string())
+                        .unwrap_or_else(|| format!("0x{:02X}", s.polling_code)),
                     s.profile
                 );
                 last = Some(s);
             }
         }
         ticks += 1;
-        if ticks % (interval.max(1) as u32) == 0 {
+        if ticks.is_multiple_of(interval.max(1) as u32) {
             if let Ok((pct, state)) = dev.battery() {
                 println!("battery: {pct}% {state}");
             }
@@ -320,7 +337,9 @@ fn cmd_update(
             None => vec![
                 std::path::PathBuf::from("Update/Local"),
                 std::path::PathBuf::from("/usr/share/rapoo/firmware"),
-                std::path::PathBuf::from("/home/m1uryci0/Downloads/Rapoo/RapooGameDev/Update/Local"),
+                std::path::PathBuf::from(
+                    "/home/m1uryci0/Downloads/Rapoo/RapooGameDev/Update/Local",
+                ),
             ],
         };
         let mut found = vec![];
@@ -354,7 +373,10 @@ fn cmd_update(
     println!("current firmware version: {}", opt_u32(current));
 
     let mut cfg = Config::load().unwrap_or_default();
-    let known = cfg.devices.get(&Config::key(vid, pid)).and_then(|d| d.fw_version);
+    let known = cfg
+        .devices
+        .get(&Config::key(vid, pid))
+        .and_then(|d| d.fw_version);
     if !force && current.is_some() && known == current {
         println!(
             "already up to date (last flashed version {}); use --force to reflash",
@@ -385,9 +407,20 @@ fn cmd_dump(dongle: bool, addr: &str, len: usize) -> Result<()> {
         let hexstr: Vec<String> = chunk.iter().map(|b| format!("{:02X}", b)).collect();
         let ascii: String = chunk
             .iter()
-            .map(|b| if b.is_ascii_graphic() || *b == b' ' { (*b as char).to_string() } else { ".".into() })
+            .map(|b| {
+                if b.is_ascii_graphic() || *b == b' ' {
+                    (*b as char).to_string()
+                } else {
+                    ".".into()
+                }
+            })
             .collect();
-        println!("{:04X}  {:<48}  {}", addr + (i * 16) as u32, hexstr.join(" "), ascii);
+        println!(
+            "{:04X}  {:<48}  {}",
+            addr + (i * 16) as u32,
+            hexstr.join(" "),
+            ascii
+        );
     }
     Ok(())
 }
@@ -408,17 +441,17 @@ fn cmd_config_show() -> Result<()> {
 fn all_fields(s: &Settings) -> Vec<(&'static str, String)> {
     let mut out = vec![];
     for i in 0..crate::eeprom::STAGES {
-        out.push((
-            leak_field(&format!("dpi.{}", i + 1)),
-            s.dpi[i].to_string(),
-        ));
+        out.push((leak_field(&format!("dpi.{}", i + 1)), s.dpi[i].to_string()));
         out.push((
             leak_field(&format!("dpi.y.{}", i + 1)),
             s.dpi_y[i].to_string(),
         ));
     }
     out.push((leak_field("dpi.active"), s.active_stage.to_string()));
-    out.push((leak_field("polling.wireless"), s.polling_wireless.to_string()));
+    out.push((
+        leak_field("polling.wireless"),
+        s.polling_wireless.to_string(),
+    ));
     out.push((leak_field("polling.cable"), s.polling_wired.to_string()));
     out.push((leak_field("scan"), s.scan_rate.to_string()));
     out.push((leak_field("lod"), s.lod.to_string()));
@@ -428,7 +461,10 @@ fn all_fields(s: &Settings) -> Vec<(&'static str, String)> {
     out.push((leak_field("glass"), bool_str(s.glass_mode)));
     out.push((leak_field("angle"), s.sensor_angle.to_string()));
     out.push((leak_field("debounce.press"), s.debounce_press.to_string()));
-    out.push((leak_field("debounce.release"), s.debounce_release.to_string()));
+    out.push((
+        leak_field("debounce.release"),
+        s.debounce_release.to_string(),
+    ));
     out.push((leak_field("sleep"), s.sleep_minutes.to_string()));
     out
 }
@@ -483,7 +519,8 @@ fn field_set(s: &mut Settings, name: &str, value: &str) -> Result<()> {
         }
         "polling.wireless" | "polling.cable" => {
             let hz: u32 = value.parse().context("Hz value, e.g. 1000")?;
-            let code = hz_to_code(hz).context("not a known polling rate (125/250/500/1000/2000/4000/8000)")?;
+            let code = hz_to_code(hz)
+                .context("not a known polling rate (125/250/500/1000/2000/4000/8000)")?;
             let _ = code;
             if name == "polling.wireless" {
                 s.polling_wireless = hz;
@@ -500,7 +537,9 @@ fn field_set(s: &mut Settings, name: &str, value: &str) -> Result<()> {
                     None => bail!("scan Hz must be 1000/2000/4000/8000"),
                 }
             } else {
-                let idx: u8 = value.parse().context("scan index 3..6 or Hz 1000/2000/4000/8000")?;
+                let idx: u8 = value
+                    .parse()
+                    .context("scan index 3..6 or Hz 1000/2000/4000/8000")?;
                 if !(3..=6).contains(&idx) {
                     bail!("scan index must be 3..6");
                 }

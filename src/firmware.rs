@@ -47,6 +47,7 @@ pub struct Application {
 #[derive(Debug, Clone)]
 pub struct FirmwarePackage {
     pub source: PathBuf,
+    #[allow(dead_code)] // kept for manifest inspection; parse uses it internally.
     pub manifest: Manifest,
     pub bin: Vec<u8>,
     pub dat: Vec<u8>,
@@ -57,8 +58,8 @@ impl FirmwarePackage {
     pub fn parse(path: &Path) -> Result<FirmwarePackage> {
         let file = File::open(path)
             .with_context(|| format!("opening firmware package {}", path.display()))?;
-        let mut zip = ZipArchive::new(file)
-            .with_context(|| format!("reading zip {}", path.display()))?;
+        let mut zip =
+            ZipArchive::new(file).with_context(|| format!("reading zip {}", path.display()))?;
 
         let manifest_bytes = {
             let mut f = zip
@@ -68,12 +69,17 @@ impl FirmwarePackage {
             f.read_to_end(&mut buf)?;
             buf
         };
-        let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
-            .context("parsing manifest.json")?;
+        let manifest: Manifest =
+            serde_json::from_slice(&manifest_bytes).context("parsing manifest.json")?;
 
         let mut bin = Vec::new();
         zip.by_name(&manifest.manifest.application.bin_file)
-            .with_context(|| format!("{} missing from package", manifest.manifest.application.bin_file))?
+            .with_context(|| {
+                format!(
+                    "{} missing from package",
+                    manifest.manifest.application.bin_file
+                )
+            })?
             .read_to_end(&mut bin)?;
 
         let mut dat = Vec::new();
@@ -111,7 +117,11 @@ pub fn crc32(data: &[u8]) -> u32 {
     for i in 0..256u32 {
         let mut c = i;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         table[i as usize] = c;
     }
@@ -136,6 +146,7 @@ const FW_CMD_LEN: usize = 16;
 
 /// Commands sent on report 0x2D.
 const CMD_FW_START: u8 = 0x01;
+#[allow(dead_code)] // chunks travel on 0x2A directly; kept for the command table.
 const CMD_FW_CHUNK: u8 = 0x02;
 const CMD_FW_END: u8 = 0x03;
 
@@ -175,11 +186,12 @@ pub fn flash(dev: &mut Device, pkg: &FirmwarePackage) -> Result<()> {
     cmd[0] = CMD_FW_START;
     cmd[1..5].copy_from_slice(&(pkg.bin.len() as u32).to_le_bytes());
     cmd[5..9].copy_from_slice(&crc.to_le_bytes());
-    fw.write_output(FW_RID_CMD, &cmd).context("sending FW start")?;
+    fw.write_output(FW_RID_CMD, &cmd)
+        .context("sending FW start")?;
     wait_status(&fw, 0)?;
 
     // 2) chunks
-    let total = (pkg.bin.len() + FW_CHUNK - 1) / FW_CHUNK;
+    let total = pkg.bin.len().div_ceil(FW_CHUNK);
     let start = Instant::now();
     for (i, chunk) in pkg.bin.chunks(FW_CHUNK).enumerate() {
         let mut payload = [0u8; FW_DATA_LEN];
@@ -199,35 +211,36 @@ pub fn flash(dev: &mut Device, pkg: &FirmwarePackage) -> Result<()> {
     let mut cmd = [0u8; FW_CMD_LEN];
     cmd[0] = CMD_FW_END;
     cmd[1..5].copy_from_slice(&crc.to_le_bytes());
-    fw.write_output(FW_RID_CMD, &cmd).context("sending FW end")?;
+    fw.write_output(FW_RID_CMD, &cmd)
+        .context("sending FW end")?;
     wait_status(&fw, 0)?;
 
-    log::info!("transfer complete in {:.1}s — device rebooting", start.elapsed().as_secs_f32());
+    log::info!(
+        "transfer complete in {:.1}s — device rebooting",
+        start.elapsed().as_secs_f32()
+    );
     Ok(())
 }
 
 fn wait_status(fw: &Hidraw, expected: u8) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        match fw.get_report_input(FW_RID_STATUS, FW_CMD_LEN) {
-            Ok(buf) => {
-                let mut b = buf.as_slice();
-                if !b.is_empty() && b[0] != 0 {
-                    // some kernels keep the report id
-                    b = &b[1.min(b.len() - 1)..];
+        if let Ok(buf) = fw.get_report_input(FW_RID_STATUS, FW_CMD_LEN) {
+            let mut b = buf.as_slice();
+            if !b.is_empty() && b[0] != 0 {
+                // some kernels keep the report id
+                b = &b[1.min(b.len() - 1)..];
+            }
+            if !b.is_empty() {
+                let status = b[0];
+                if status == expected || status == 0x01 {
+                    return Ok(());
                 }
-                if !b.is_empty() {
-                    let status = b[0];
-                    if status == expected || status == 0x01 {
-                        return Ok(());
-                    }
-                    if status != 0x02 {
-                        // non-busy unexpected status: treat as done-with-error
-                        bail!("firmware interface status 0x{:02X}", status);
-                    }
+                if status != 0x02 {
+                    // non-busy unexpected status: treat as done-with-error
+                    bail!("firmware interface status 0x{:02X}", status);
                 }
             }
-            Err(_) => {}
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -259,7 +272,9 @@ fn dev_pid(dev: &Device) -> Result<u16> {
 pub fn find_packages(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = vec![];
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for e in entries.flatten() {
             let p = e.path();
             if p.is_dir() {

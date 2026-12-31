@@ -43,6 +43,8 @@ pub struct DeviceProfile {
 }
 
 impl DeviceProfile {
+    /// Vendor id of the profile (all Rapoo models share 0x24AE).
+    #[allow(dead_code)] // kept for API completeness; node.vid is used live instead.
     pub fn vid(&self) -> u16 {
         self.vid as u16
     }
@@ -73,10 +75,7 @@ impl DeviceProfile {
         dc.get("keyLight").is_some()
             || dc.get("lightModel").is_some()
             || dc.get("lightMonochromatic").is_some()
-            || self
-                .pids
-                .iter()
-                .any(|p| (0x4000..=0x40ff).contains(p))
+            || self.pids.iter().any(|p| (0x4000..=0x40ff).contains(p))
     }
 
     pub fn has_light(&self) -> bool {
@@ -101,15 +100,24 @@ impl DeviceProfile {
     }
 
     pub fn is_4k(&self) -> bool {
-        self.capability.get("is4K").and_then(Value::as_bool).unwrap_or(false)
+        self.capability
+            .get("is4K")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     }
 
     pub fn has_pair(&self) -> bool {
-        self.capability.get("hasPair").and_then(Value::as_bool).unwrap_or(false)
+        self.capability
+            .get("hasPair")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     }
 
     pub fn has_oled(&self) -> bool {
-        self.capability.get("hasOled").and_then(Value::as_bool).unwrap_or(false)
+        self.capability
+            .get("hasOled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     }
 
     pub fn has_macro(&self) -> bool {
@@ -150,7 +158,12 @@ impl DeviceProfile {
             .get("report")
             .and_then(|r| r.get("value"))
             .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(|v| v.as_u64()).map(|v| v as u32).collect())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64())
+                    .map(|v| v as u32)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -192,7 +205,9 @@ impl DeviceProfile {
 /// The full catalog: every model known to the original app.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Catalog {
+    /// Vendor id shared by every profile (asserted by tests).
     #[serde(default)]
+    #[allow(dead_code)]
     pub vid: u64,
     pub profiles: Vec<DeviceProfile>,
 }
@@ -212,8 +227,11 @@ impl Catalog {
     }
 
     /// Find a profile by exact model name.
+    #[allow(dead_code)] // kept for the catalog API; used by scripts/tests.
     pub fn find_by_name(&self, name: &str) -> Option<&DeviceProfile> {
-        self.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+        self.profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
     }
 
     /// Synthesize a profile for an unknown VID:PID (generic mode).
@@ -232,7 +250,9 @@ impl Catalog {
 
     /// Resolve the profile for a VID:PID, falling back to generic mode.
     pub fn resolve(&self, vid: u16, pid: u16) -> DeviceProfile {
-        self.find(vid, pid).cloned().unwrap_or_else(|| self.generic(vid, pid))
+        self.find(vid, pid)
+            .cloned()
+            .unwrap_or_else(|| self.generic(vid, pid))
     }
 }
 

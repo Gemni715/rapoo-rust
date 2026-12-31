@@ -1,19 +1,24 @@
 //! Device session: discovery of Rapoo config interfaces and the exchange
-//! engine ported from the reference Linux driver (verified against Windows
-//! driver 1.6.29).
+//! engine (ported from the reference Linux driver, verified against Windows
+//! driver 1.6.29 and live on a 24ae:4433 device).
 //!
-//! Timing rules replicated from the reference implementation:
+//! Two link behaviours were observed and are handled separately:
 //! - 50 ms gap between exchanges (the Windows driver sleeps 50 ms after
 //!   every command);
-//! - busy (0x02) shows up within ~4 ms; an OK only counts after busy was
+//! - Dongle (RF, target 0xA5): the reference driver's handshake — busy
+//!   (0x02) shows up within ~4 ms and an OK only counts after busy was
 //!   seen, otherwise the frame was lost by the dongle and is resent (up to
-//!   4 sends, 2 s total deadline);
-//! - even a clean busy->OK sequence can hand back the *previous* answer
-//!   (~1 in 200 frames), so every block read is checked against the previous
-//!   answer using a battery query (whose answer can never look like a block
-//!   answer, byte 1 != 0) as a staleness marker;
-//! - every write is read back and resent on mismatch (writes over the
-//!   dongle can be lost).
+//!   4 sends, 2 s total deadline); even a clean busy->OK sequence can hand
+//!   back the *previous* answer (~1 in 200 frames), so every block read is
+//!   checked against a battery query (whose answer can never look like a
+//!   block answer, byte 1 != 0) as a staleness marker.
+//! - Wired (USB, target 0xFF): answers arrive within ~1-9 ms and the busy
+//!   phase is intermittent — a firmware-version query answers OK directly,
+//!   and busy markers last ~2 ms, less than one poll tick. The first OK is
+//!   therefore accepted; an OK identical to the answer retained before the
+//!   send may be stale and is accepted only after a settle window (the
+//!   bytes are the same either way).
+//! - every write is read back and resent on mismatch (writes can be lost).
 
 use std::time::{Duration, Instant};
 
@@ -21,14 +26,16 @@ use anyhow::{bail, Context, Result};
 
 use crate::eeprom::{BlockMap, Settings};
 use crate::hidraw::{self, Hidraw, HidrawNode};
-use crate::protocol::{
-    self, CONN_DONGLE, CONN_WIRED, FRAME_LEN,
-};
+use crate::protocol::{self, CONN_DONGLE, CONN_WIRED, FRAME_LEN};
 
 /// Exchange timing (seconds), from the reference driver.
 const GAP: Duration = Duration::from_millis(50);
 const ACCEPT: Duration = Duration::from_millis(100);
 const SENDS: usize = 4;
+/// Wired-only: settle window for an OK identical to the retained answer,
+/// and the budget before a stuck-busy frame is resent.
+const SETTLE: Duration = Duration::from_millis(50);
+const BUDGET: Duration = Duration::from_millis(300);
 const STALE_RETRIES: usize = 4;
 const POLL_TICK: Duration = Duration::from_millis(2);
 
@@ -100,14 +107,32 @@ pub fn pick(catalog: &crate::catalog::Catalog, want_dongle: bool) -> Result<Foun
             .cloned()
     };
     let chosen = chosen.context("no usable Rapoo interface")?;
-    log::debug!("picked {} via {:?} on {}", named(&chosen), chosen.link, chosen.node.path.display());
+    log::debug!(
+        "picked {} via {:?} on {}",
+        named(&chosen),
+        chosen.link,
+        chosen.node.path.display()
+    );
     Ok(chosen)
+}
+
+/// Whether a wired OK answer may be accepted now.
+///
+/// - `busy`: a non-OK marker (0x02 busy / 0x00 pending) preceded this OK —
+///   fresh by the handshake.
+/// - `before`: the answer retained before the frame was sent. An OK that
+///   differs from it is fresh; an identical one may be stale, so it is
+///   accepted only once `waited` reaches SETTLE — the bytes are the same
+///   either way.
+fn wired_accept(busy: bool, before: Option<&[u8]>, resp: &[u8], waited: Duration) -> bool {
+    busy || before.is_none_or(|b| b != resp) || waited >= SETTLE
 }
 
 /// One open config interface with the exchange engine.
 pub struct Device {
     hid: Hidraw,
     link: Link,
+    #[allow(dead_code)] // kept for diagnostics; the GUI shows the catalog name.
     profile_name: String,
     last_done: Instant,
     last_resp: Option<Vec<u8>>,
@@ -134,6 +159,7 @@ impl Device {
         self.link
     }
 
+    #[allow(dead_code)] // kept for diagnostics API completeness.
     pub fn profile_name(&self) -> &str {
         &self.profile_name
     }
@@ -147,8 +173,19 @@ impl Device {
     }
 
     /// Send one frame and return the normalised 31-byte answer
-    /// `[status, echo x3, data...]` (report id stripped).
+    /// `[status, echo x3, data...]` (report id stripped), using the exchange
+    /// rules of the active link.
     fn request(&mut self, frame: &[u8; FRAME_LEN]) -> Result<Vec<u8>> {
+        match self.link {
+            Link::Wired => self.request_wired(frame),
+            Link::Dongle => self.request_dongle(frame),
+        }
+    }
+
+    /// Dongle (RF) exchange — the reference driver's handshake: busy (0x02)
+    /// within ~4 ms, an OK only counts after busy was seen, otherwise the
+    /// frame was lost and is resent (up to SENDS, 2 s total).
+    fn request_dongle(&mut self, frame: &[u8; FRAME_LEN]) -> Result<Vec<u8>> {
         // gap between exchanges
         let wait = self.last_done.elapsed();
         if wait < GAP {
@@ -184,11 +221,90 @@ impl Device {
                 // OK without ever going busy: the frame was lost (its OK is
                 // the *previous* command's answer). Resend, up to SENDS.
                 if sent.elapsed() >= ACCEPT {
-                    log::debug!("frame lost (no busy within {}ms), resend #{}", ACCEPT.as_millis(), send + 1);
+                    log::debug!(
+                        "frame lost (no busy within {}ms), resend #{}",
+                        ACCEPT.as_millis(),
+                        send + 1
+                    );
                     break;
                 }
             }
             self.last_done = Instant::now();
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        bail!("no answer from the device (asleep? move it / replug and retry)")
+    }
+
+    /// Wired (USB) exchange. The device answers within ~1-9 ms; its busy
+    /// phase is intermittent (a firmware-version query answers OK with no
+    /// busy at all, and busy markers last ~2 ms — less than one poll tick),
+    /// so the first OK is accepted. The input report keeps the previous
+    /// answer: an OK identical to the one retained before the send may be
+    /// stale and is accepted only after SETTLE (the bytes are the same
+    /// either way). Frames that produce no answer at all are resent.
+    fn request_wired(&mut self, frame: &[u8; FRAME_LEN]) -> Result<Vec<u8>> {
+        // The answer retained before the send doubles as a staleness marker.
+        let before = match self.get_input() {
+            Ok(v) if !v.is_empty() => Some(v),
+            _ => None,
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for send in 0..SENDS {
+            // gap between exchanges
+            let wait = self.last_done.elapsed();
+            if wait < GAP {
+                std::thread::sleep(GAP - wait);
+            }
+            self.hid
+                .write_output(protocol::RID, &frame[1..])
+                .context("sending frame")?;
+            let sent = Instant::now();
+            let mut busy = false;
+            let mut saw_data = false;
+            let mut answer: Option<Vec<u8>> = None;
+            loop {
+                std::thread::sleep(POLL_TICK);
+                let resp = self.get_input().context("reading answer")?;
+                let mut norm = resp;
+                if !norm.is_empty() && norm[0] == protocol::RID {
+                    norm = norm[1..].to_vec();
+                }
+                if norm.is_empty() {
+                    // Nothing at all: the device is asleep or the frame was
+                    // lost. Resend after ACCEPT.
+                    if !saw_data && sent.elapsed() >= ACCEPT {
+                        log::debug!(
+                            "wired: no answer within {}ms, resend #{}",
+                            ACCEPT.as_millis(),
+                            send + 1
+                        );
+                        break;
+                    }
+                    continue;
+                }
+                saw_data = true;
+                if norm[0] != protocol::ACK_OK {
+                    // 0x02 busy (or 0x00 pending): the device is working.
+                    busy = true;
+                    if sent.elapsed() >= BUDGET {
+                        log::debug!("wired: stuck busy, resend #{}", send + 1);
+                        break;
+                    }
+                    continue;
+                }
+                if wired_accept(busy, before.as_deref(), &norm, sent.elapsed()) {
+                    answer = Some(norm);
+                    break;
+                }
+            }
+            self.last_done = Instant::now();
+            if let Some(ans) = answer {
+                self.last_resp = Some(ans.clone());
+                return Ok(ans);
+            }
             if Instant::now() >= deadline {
                 break;
             }
@@ -209,7 +325,9 @@ impl Device {
     /// serves as the staleness marker.
     fn battery_resp(&mut self) -> Option<Vec<u8>> {
         for _ in 0..STALE_RETRIES {
-            let resp = self.request(&self.frame_len(protocol::CMD_BATTERY, 0, 0)).ok()?;
+            let resp = self
+                .request(&self.frame_len(protocol::CMD_BATTERY, 0, 0))
+                .ok()?;
             if resp.len() >= 3 && resp[1] != 0 {
                 return Some(resp);
             }
@@ -287,12 +405,14 @@ impl Device {
     }
 
     /// Read one byte.
+    #[allow(dead_code)] // kept for the byte-level API; blocks cover live use.
     pub fn read_byte(&mut self, addr: u32) -> Result<u8> {
         Ok(self.read_block(addr, 1)?[0])
     }
 
     /// Write one byte (read-modify-write via the containing block when it
     /// is one of the driver blocks; otherwise a direct 1-byte write).
+    #[allow(dead_code)]
     pub fn write_byte(&mut self, addr: u32, value: u8) -> Result<()> {
         self.write_block(addr, &[value])
     }
@@ -307,7 +427,7 @@ impl Device {
                 Ok(c) => out.extend_from_slice(&c),
                 Err(e) => {
                     log::warn!("region read at 0x{:03X} failed: {}", addr + off as u32, e);
-                    out.extend(std::iter::repeat(b'?').take(chunk));
+                    out.extend(std::iter::repeat_n(b'?', chunk));
                 }
             }
             off += chunk;
@@ -321,7 +441,9 @@ impl Device {
 
     /// (battery percent, charge state).
     pub fn battery(&mut self) -> Result<(u8, &'static str)> {
-        let resp = self.battery_resp().context("no battery answer from the device")?;
+        let resp = self
+            .battery_resp()
+            .context("no battery answer from the device")?;
         let state = match resp[1] {
             1 => "discharging",
             2 => "charging",
@@ -358,7 +480,7 @@ impl Device {
     /// Write every block that differs, in address order, verifying each;
     /// then apply the individual RF/protocol byte writes.
     pub fn write_settings(&mut self, before: &BlockMap, after: &Settings) -> Result<Vec<u32>> {
-        let new_blocks = after.into_blocks(before.clone());
+        let new_blocks = after.clone().into_blocks(before.clone());
         let mut changed = vec![];
         for (addr, _) in crate::eeprom::BlockMap::ALL {
             if before.get(addr) != new_blocks.get(addr) {
@@ -375,7 +497,10 @@ impl Device {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{:02x}", x))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -401,5 +526,39 @@ mod tests {
     #[test]
     fn hex_format() {
         assert_eq!(hex(&[0x01, 0xAB]), "01 ab");
+    }
+
+    #[test]
+    fn wired_accept_rules() {
+        // busy handshake seen -> fresh regardless of retention
+        assert!(wired_accept(
+            true,
+            Some(&[0x01, 0x00]),
+            &[0x01, 0x02, 0x64],
+            Duration::ZERO
+        ));
+        // no retained answer (cold start) -> accept
+        assert!(wired_accept(false, None, &[0x01], Duration::ZERO));
+        // differs from the retained answer -> fresh
+        assert!(wired_accept(
+            false,
+            Some(&[0x01, 0x00, 0x00]),
+            &[0x01, 0x02, 0x64],
+            Duration::ZERO
+        ));
+        // identical, too early -> wait
+        assert!(!wired_accept(
+            false,
+            Some(&[0x01, 0x02, 0x64]),
+            &[0x01, 0x02, 0x64],
+            Duration::from_millis(10)
+        ));
+        // identical, settled -> accept (same value either way)
+        assert!(wired_accept(
+            false,
+            Some(&[0x01, 0x02, 0x64]),
+            &[0x01, 0x02, 0x64],
+            SETTLE
+        ));
     }
 }

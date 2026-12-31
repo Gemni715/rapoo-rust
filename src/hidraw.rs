@@ -25,18 +25,17 @@ pub struct HidrawNode {
 }
 
 fn ioc(direction: u32, ty: u8, nr: u8, size: u32) -> libc::c_ulong {
-    ((direction as u64) << 30)
-        | ((size as u64) << 16)
-        | ((ty as u64) << 8)
-        | (nr as u64)
+    ((direction as u64) << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64)
 }
 
+#[allow(dead_code)] // feature-report ioctl kept for API completeness.
 fn hidiocgfeature(size: usize) -> libc::c_ulong {
     ioc(3, b'H', 0x07, size as u32)
 }
 fn hidiocginput(size: usize) -> libc::c_ulong {
     ioc(3, b'H', 0x0A, size as u32)
 }
+#[allow(dead_code)]
 fn hidioscfeature(size: usize) -> libc::c_ulong {
     ioc(3, b'H', 0x06, size as u32)
 }
@@ -50,7 +49,9 @@ pub fn enumerate() -> Result<Vec<HidrawNode>> {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let rest = name.strip_prefix("hidraw").unwrap_or("");
-        let Ok(num) = rest.parse::<u32>() else { continue };
+        let Ok(num) = rest.parse::<u32>() else {
+            continue;
+        };
         let dev = base.join(&name).join("device");
         let uevent = fs::read_to_string(dev.join("uevent")).unwrap_or_default();
         let mut vid = 0u16;
@@ -86,7 +87,9 @@ pub fn enumerate() -> Result<Vec<HidrawNode>> {
 /// True when the report descriptor declares a given report id anywhere
 /// (the cheap `85 <rid>` item check used by the reference driver).
 pub fn descriptor_has_report(node: &HidrawNode, rid: u8) -> bool {
-    node.descriptor.windows(2).any(|w| w[0] == 0x85 && w[1] == rid)
+    node.descriptor
+        .windows(2)
+        .any(|w| w[0] == 0x85 && w[1] == rid)
 }
 
 /// Per-report-id layout collected from a vendor report descriptor.
@@ -125,11 +128,10 @@ pub fn parse_vendor_reports(descriptor: &[u8]) -> Vec<ReportInfo> {
         if let Some(mut info) = current.take() {
             // Main items accumulate *bits* (report size is in bits); convert
             // to whole bytes, rounding up for bit-level tail fields.
-            info.in_bytes = (info.in_bytes + 7) / 8;
-            info.out_bytes = (info.out_bytes + 7) / 8;
-            info.feature_bytes = (info.feature_bytes + 7) / 8;
-            if info.id != 0 && (info.in_bytes > 0 || info.out_bytes > 0 || info.feature_bytes > 0)
-            {
+            info.in_bytes = info.in_bytes.div_ceil(8);
+            info.out_bytes = info.out_bytes.div_ceil(8);
+            info.feature_bytes = info.feature_bytes.div_ceil(8);
+            if info.id != 0 && (info.in_bytes > 0 || info.out_bytes > 0 || info.feature_bytes > 0) {
                 out.push(info);
             }
         }
@@ -165,7 +167,8 @@ pub fn parse_vendor_reports(descriptor: &[u8]) -> Vec<ReportInfo> {
             0x04 => {
                 // usage page (global)
                 let new_page = data as u16;
-                if new_page != usage_page && (is_vendor_page(usage_page) || is_vendor_page(new_page))
+                if new_page != usage_page
+                    && (is_vendor_page(usage_page) || is_vendor_page(new_page))
                 {
                     // Entering or leaving a vendor section: close the report.
                     flush(&mut current, &mut out);
@@ -180,8 +183,8 @@ pub fn parse_vendor_reports(descriptor: &[u8]) -> Vec<ReportInfo> {
                 }
                 rid = data as u8;
             }
-            0x74 => size = data,   // report size
-            0x94 => count = data,  // report count
+            0x74 => size = data,                    // report size
+            0x94 => count = data,                   // report count
             0xA4 => stack.push((rid, size, count)), // push
             0xB4 => {
                 if let Some(p) = stack.pop() {
@@ -263,6 +266,7 @@ impl Hidraw {
     }
 
     /// GET_REPORT(Feature).
+    #[allow(dead_code)] // feature reports unused by the protocol; kept complete.
     pub fn get_report_feature(&self, rid: u8, len: usize) -> io::Result<Vec<u8>> {
         let mut buf = vec![0u8; len + 1];
         buf[0] = rid;
@@ -275,6 +279,7 @@ impl Hidraw {
     }
 
     /// SET_REPORT(Feature).
+    #[allow(dead_code)]
     pub fn set_report_feature(&self, rid: u8, data: &[u8]) -> io::Result<()> {
         let mut buf = Vec::with_capacity(data.len() + 1);
         buf.push(rid);
@@ -305,7 +310,7 @@ impl Hidraw {
             events: libc::POLLIN,
             revents: 0,
         };
-        let ms = timeout.as_millis().max(0) as libc::c_int;
+        let ms = timeout.as_millis() as libc::c_int;
         let ret = unsafe { libc::poll(&mut pfd, 1, ms) };
         if ret <= 0 {
             return Ok(None);
@@ -351,20 +356,18 @@ mod tests {
         let desc: Vec<u8> = vec![
             0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, // mouse collection
             0x85, 0x02, 0x75, 0x08, 0x95, 0x08, 0x81, 0x02, // some input
-            0xC0,
-            0x06, 0x00, 0xFF, // usage page 0xFF00
-            0x09, 0x0E,       // usage 0x0E
-            0xA1, 0x01,       // collection application
-            0x85, 0xBA,       // report id 0xBA
-            0x75, 0x08,       // report size 8
-            0x95, 0x1F,       // report count 31
+            0xC0, 0x06, 0x00, 0xFF, // usage page 0xFF00
+            0x09, 0x0E, // usage 0x0E
+            0xA1, 0x01, // collection application
+            0x85, 0xBA, // report id 0xBA
+            0x75, 0x08, // report size 8
+            0x95, 0x1F, // report count 31
             0x09, 0x01, 0x81, 0x00, // usage, input
             0x09, 0x01, 0x91, 0x00, // usage, output
-            0xC0,             // end collection
+            0xC0, // end collection
             0x06, 0x0B, 0xFF, // usage page 0xFF0B (fw) -> flushes
-            0x0A, 0x04, 0x01, 0xA1, 0x01,
-            0x85, 0x2A, 0x75, 0x08, 0x95, 0x3C, 0x09, 0x60, 0x81, 0x02,
-            0xC0,
+            0x0A, 0x04, 0x01, 0xA1, 0x01, 0x85, 0x2A, 0x75, 0x08, 0x95, 0x3C, 0x09, 0x60, 0x81,
+            0x02, 0xC0,
         ];
         let reports = parse_vendor_reports(&desc);
         let ba = reports.iter().find(|r| r.id == 0xBA).expect("0xBA present");

@@ -30,6 +30,7 @@ pub const CMD_FW_VERSION: u8 = 0xA3;
 
 /// Status bytes.
 pub const ACK_OK: u8 = 0x01;
+#[allow(dead_code)] // used by unit tests; the exchange engine inlines the check.
 pub const ACK_BUSY: u8 = 0x02;
 
 /// Connection-target byte (frame[1]).
@@ -88,6 +89,7 @@ pub fn build_frame_len(target: u8, cmd: u8, addr: u32, length: u8) -> [u8; FRAME
 
 /// Outcome of parsing one GET_REPORT answer buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // answer-classification API; exercised by unit tests.
 pub enum Answer {
     /// status 0x02 — device busy, poll again.
     Busy,
@@ -99,6 +101,7 @@ pub enum Answer {
 
 /// Normalise a raw GET_REPORT buffer (report id may or may not be kept by
 /// the kernel) and classify the answer.
+#[allow(dead_code)] // kept for the answer API; device.rs inlines the hot path.
 pub fn parse_answer(buf: &[u8]) -> Answer {
     let mut b = buf;
     if !b.is_empty() && b[0] == RID {
@@ -118,6 +121,7 @@ pub fn parse_answer(buf: &[u8]) -> Answer {
 
 /// True when the answer's echo fields match the request that produced it.
 /// Echo = [target, opcode, length]; a mismatch means a stale answer.
+#[allow(dead_code)] // kept for stale-detection API; read_block compares whole answers.
 pub fn echo_matches(answer: &[u8], target: u8, cmd: u8, len: usize) -> bool {
     // answer without report id: [status, target, cmd, len, data...]
     answer.len() >= 4 && answer[1] == target && answer[2] == cmd && answer[3] as usize == len
