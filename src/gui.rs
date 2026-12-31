@@ -629,6 +629,15 @@ impl RapooApp {
         });
         ui.add_space(6.0);
         ui.group(|ui| {
+            ui.strong("Factory lighting");
+            ui.separator();
+            match factory_light_summary(&self.profile) {
+                Some(text) => ui.monospace(text),
+                None => ui.label("No factory lighting table in the catalog."),
+            }
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
             ui.strong("Button functions");
             ui.separator();
             let bf = self.profile.base_functions();
@@ -747,6 +756,35 @@ fn option_u64(v: Option<u64>) -> String {
 
 fn option_u32(v: Option<u32>) -> String {
     v.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+}
+
+/// One line per mode of the factory lighting table, if the catalog has one.
+fn factory_light_summary(profile: &DeviceProfile) -> Option<String> {
+    let modes = profile.default_config.get("light")?.as_array()?;
+    let mut out = String::new();
+    for (i, m) in modes.iter().enumerate() {
+        let model = m.get("model").and_then(|v| v.as_u64()).unwrap_or(i as u64);
+        let brightness = m.get("brightness").and_then(|v| v.as_u64()).unwrap_or(0);
+        let speed = m.get("speed").and_then(|v| v.as_u64()).unwrap_or(0);
+        let colors: Vec<String> = m
+            .get("colors")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c.as_str())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "mode {:<2} brightness {} speed {} colors {}\n",
+            model,
+            brightness,
+            speed,
+            colors.join(",")
+        ));
+    }
+    Some(out.trim_end().to_string())
 }
 
 fn pids_hex(p: &DeviceProfile) -> String {

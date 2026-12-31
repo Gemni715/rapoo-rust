@@ -409,9 +409,11 @@ mod tests {
 
     #[test]
     fn extra_writes_use_profile_base() {
-        let mut s = Settings::default();
-        s.rf_maximum = Some(true);
-        s.comm_protocol = Some(2);
+        let s = Settings {
+            rf_maximum: Some(true),
+            comm_protocol: Some(2),
+            ..Default::default()
+        };
         let w = s.extra_writes();
         assert!(w.contains(&(0x600 + 728, 1u8)));
         assert!(w.contains(&(96, 2u8)));

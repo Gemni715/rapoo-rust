@@ -647,7 +647,7 @@ mod tests {
         assert!(parse_bool("on").unwrap());
         assert!(!parse_bool("off").unwrap());
         assert!(parse_bool("TRUE").unwrap());
-        assert!(parse_bool("0").is_err() == false);
+        assert!(!parse_bool("0").is_err());
     }
 
     #[test]
