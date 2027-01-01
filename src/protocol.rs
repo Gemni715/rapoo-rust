@@ -113,7 +113,13 @@ pub fn parse_answer(buf: &[u8]) -> Answer {
     match b[0] {
         ACK_BUSY => Answer::Busy,
         ACK_OK => Answer::Ok {
-            payload: b[4..].to_vec(),
+            // a normal answer is [status, echo×3, data]; tolerate short
+            // ones instead of panicking on `b[4..]`.
+            payload: if b.len() >= 4 {
+                b[4..].to_vec()
+            } else {
+                Vec::new()
+            },
         },
         other => Answer::Other(other),
     }
@@ -265,6 +271,24 @@ mod tests {
     fn busy_is_detected() {
         assert_eq!(parse_answer(&[RID, ACK_BUSY, 0, 0, 0]), Answer::Busy);
         assert_eq!(parse_answer(&[ACK_BUSY]), Answer::Busy);
+    }
+
+    /// L1 regression: a short OK answer (fewer than 4 bytes after the
+    /// status) must yield an empty payload instead of panicking on `b[4..]`.
+    #[test]
+    fn short_ok_answers_do_not_panic() {
+        match parse_answer(&[ACK_OK]) {
+            Answer::Ok { payload } => assert!(payload.is_empty()),
+            _ => panic!("expected Ok"),
+        }
+        match parse_answer(&[RID, ACK_OK, 0, 0]) {
+            Answer::Ok { payload } => assert!(payload.is_empty()),
+            _ => panic!("expected Ok"),
+        }
+        match parse_answer(&[ACK_OK, 0xFF, 0xA4]) {
+            Answer::Ok { payload } => assert!(payload.is_empty()),
+            _ => panic!("expected Ok"),
+        }
     }
 
     #[test]

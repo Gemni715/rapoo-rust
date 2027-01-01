@@ -66,7 +66,7 @@ Base do perfil 0: `0x600`; perfil N: `0x600 + 1024·N` (8 perfis).
 
 | Bloco | Endereço | Tam | Conteúdo |
 |---|---|---|---|
-| PERF | 0x880 | 4 | [0] polling sem fio, [2] polling cabo |
+| PERF | 0x880 | 4 | [0] polling sem fio, [1] key scan rate, [2] polling cabo, [3] desconhecido |
 | SENSOR | 0x884 | 4 | [0] LOD |
 | DPI_X | 0x888 | 16 | 7× u16 LE (X) |
 | DPI_CUR | 0x898 | 4 | estágio ativo (base 0) |

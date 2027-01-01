@@ -280,10 +280,15 @@ impl Device {
                 .context("sending frame")?;
             let sent = Instant::now();
             let mut busy = false;
-            let mut saw_data = false;
             let mut answer: Option<Vec<u8>> = None;
             loop {
                 std::thread::sleep(POLL_TICK);
+                // The outer deadline also applies inside the poll: once data
+                // has been seen, empty answers used to loop forever (the
+                // outer deadline is only checked after this loop breaks).
+                if Instant::now() >= deadline {
+                    break;
+                }
                 let resp = self.get_input().context("reading answer")?;
                 let mut norm = resp;
                 if !norm.is_empty() && norm[0] == protocol::RID {
@@ -291,8 +296,10 @@ impl Device {
                 }
                 if norm.is_empty() {
                     // Nothing at all: the device is asleep or the frame was
-                    // lost. Resend after ACCEPT.
-                    if !saw_data && sent.elapsed() >= ACCEPT {
+                    // lost. Resend after ACCEPT — also after data was seen,
+                    // since a seen answer may have been stale or the real
+                    // answer may still be missing.
+                    if sent.elapsed() >= ACCEPT {
                         log::debug!(
                             "wired: no answer within {}ms, resend #{}",
                             ACCEPT.as_millis(),
@@ -302,7 +309,6 @@ impl Device {
                     }
                     continue;
                 }
-                saw_data = true;
                 if norm[0] != protocol::ACK_OK {
                     // 0x02 busy (or 0x00 pending): the device is working.
                     busy = true;
@@ -354,6 +360,12 @@ impl Device {
 
     /// Read a block, rejecting stale answers (the reference driver's logic).
     pub fn read_block(&mut self, addr: u32, length: usize) -> Result<Vec<u8>> {
+        // The length byte is u8, and the largest answer after stripping is
+        // 31 bytes ([status, echo×3, data]) — beyond that no answer can ever
+        // satisfy `need` and the call would retry until the deadline.
+        if length > 27 {
+            bail!("read length {length} exceeds one report (max 27)");
+        }
         // Reads carry the length in byte 3 with no payload.
         let frame = self.frame_len(protocol::CMD_READ, addr, length as u8);
         // A valid answer carries status + 3 echo bytes + the payload. A
@@ -446,10 +458,17 @@ impl Device {
         let mut off = 0usize;
         while off < len {
             let chunk = (8).min(len - off);
-            match self.read_block(addr + off as u32, chunk) {
+            // checked arithmetic: `addr + off` used to overflow u32 near
+            // the top of the address space (panic in debug, wrong address
+            // in release).
+            let at = u64::from(addr)
+                .checked_add(off as u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .context("region address overflows u32")?;
+            match self.read_block(at, chunk) {
                 Ok(c) => out.extend_from_slice(&c),
                 Err(e) => {
-                    log::warn!("region read at 0x{:03X} failed: {}", addr + off as u32, e);
+                    log::warn!("region read at 0x{:03X} failed: {}", at, e);
                     out.extend(std::iter::repeat_n(b'?', chunk));
                 }
             }

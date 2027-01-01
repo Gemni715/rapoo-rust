@@ -297,6 +297,12 @@ impl Hidraw {
         let n = unsafe { libc::write(self.fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
         if n < 0 {
             Err(io::Error::last_os_error())
+        } else if n as usize != buf.len() {
+            // partial write: the kernel accepted fewer bytes than we sent
+            Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "hidraw write was partial",
+            ))
         } else {
             Ok(())
         }

@@ -184,7 +184,11 @@ pub fn flash(dev: &mut Device, pkg: &FirmwarePackage) -> Result<()> {
     // 1) start
     let mut cmd = [0u8; FW_CMD_LEN];
     cmd[0] = CMD_FW_START;
-    cmd[1..5].copy_from_slice(&(pkg.bin.len() as u32).to_le_bytes());
+    cmd[1..5].copy_from_slice(
+        &u32::try_from(pkg.bin.len())
+            .context("image larger than 4 GiB")?
+            .to_le_bytes(),
+    );
     cmd[5..9].copy_from_slice(&crc.to_le_bytes());
     fw.write_output(FW_RID_CMD, &cmd)
         .context("sending FW start")?;
@@ -194,8 +198,9 @@ pub fn flash(dev: &mut Device, pkg: &FirmwarePackage) -> Result<()> {
     let total = pkg.bin.len().div_ceil(FW_CHUNK);
     let start = Instant::now();
     for (i, chunk) in pkg.bin.chunks(FW_CHUNK).enumerate() {
+        let seq = u16::try_from(i).context("too many chunks: sequence number wraps")?;
         let mut payload = [0u8; FW_DATA_LEN];
-        payload[0..2].copy_from_slice(&(i as u16).to_le_bytes());
+        payload[0..2].copy_from_slice(&seq.to_le_bytes());
         payload[2..4].copy_from_slice(&(chunk.len() as u16).to_le_bytes());
         payload[4..4 + chunk.len()].copy_from_slice(chunk);
         fw.write_output(FW_RID_DATA, &payload)
@@ -222,17 +227,24 @@ pub fn flash(dev: &mut Device, pkg: &FirmwarePackage) -> Result<()> {
     Ok(())
 }
 
+/// Extract the status byte from a firmware-interface status report.
+/// `Hidraw::get_report_input` already strips the report id when the kernel
+/// keeps it, so normally the first byte IS the status. Strip one leading
+/// byte only when it is the RID itself (defensive against kernels that
+/// keep it); statuses are 0x00/0x01/0x02 and never equal the RID (0x2C).
+fn status_from(buf: &[u8]) -> Option<u8> {
+    let mut b = buf;
+    if b.first() == Some(&FW_RID_STATUS) {
+        b = &b[1..];
+    }
+    b.first().copied()
+}
+
 fn wait_status(fw: &Hidraw, expected: u8) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Ok(buf) = fw.get_report_input(FW_RID_STATUS, FW_CMD_LEN) {
-            let mut b = buf.as_slice();
-            if !b.is_empty() && b[0] != 0 {
-                // some kernels keep the report id
-                b = &b[1.min(b.len() - 1)..];
-            }
-            if !b.is_empty() {
-                let status = b[0];
+            if let Some(status) = status_from(&buf) {
                 if status == expected || status == 0x01 {
                     return Ok(());
                 }
@@ -317,5 +329,19 @@ mod tests {
             }
         }
         log::warn!("no firmware package available for testing");
+    }
+
+    /// M1 regression: the report id must be stripped at most once (it is
+    /// already removed by `get_report_input` when the kernel keeps it).
+    #[test]
+    fn status_from_strips_rid_once() {
+        // kernel stripped the RID: first byte is already the status
+        assert_eq!(status_from(&[0x01, 0x00, 0x00]), Some(0x01));
+        assert_eq!(status_from(&[0x00, 0x00, 0x00]), Some(0x00));
+        assert_eq!(status_from(&[0x02, 0x00, 0x00]), Some(0x02));
+        // kernel kept the RID: strip exactly one byte
+        assert_eq!(status_from(&[FW_RID_STATUS, 0x01]), Some(0x01));
+        assert_eq!(status_from(&[FW_RID_STATUS]), None);
+        assert_eq!(status_from(&[]), None);
     }
 }

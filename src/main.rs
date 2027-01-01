@@ -278,17 +278,28 @@ fn cmd_set(dongle: bool, field: &str, value: &str) -> Result<()> {
     field_set(&mut settings, field, value)?;
     let after = field_get(&settings, field)?;
     let changed = dev.write_settings(&blocks, &settings)?;
-    // save to user config
-    let mut cfg = Config::load().unwrap_or_default();
+    // save to user config (a failed save must not be reported as "saved")
+    let mut cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("config load failed, starting fresh: {e:#}");
+            Config::default()
+        }
+    };
     {
         let entry = cfg.device_mut(vid, pid);
         entry.name = name.clone();
         entry.settings = settings.clone();
     }
-    let _ = cfg.save();
+    let saved = cfg.save().is_ok();
     println!(
-        "{name}: {field} {before} -> {after} ({} block write(s), saved)",
-        changed.len()
+        "{name}: {field} {before} -> {after} ({} block write(s), {})",
+        changed.len(),
+        if saved {
+            "config saved"
+        } else {
+            "config NOT saved"
+        }
     );
     Ok(())
 }
@@ -297,7 +308,10 @@ fn cmd_monitor(dongle: bool, interval: u64) -> Result<()> {
     let (mut dev, name, _vid, _pid) = connect(dongle)?;
     println!("monitoring {name} ({:?}) — Ctrl-C to stop", dev.link());
     let mut last: Option<StatusReport> = None;
-    let mut ticks = 0u32;
+    let mut ticks = 0u64;
+    // the CLI documents `interval` in SECONDS; the loop ticks every 50 ms,
+    // so convert once (saturating: a huge interval must not overflow).
+    let every = interval.max(1).saturating_mul(20);
     loop {
         if let Some(s) = dev.poll_status() {
             if last.as_ref() != Some(&s) {
@@ -315,7 +329,7 @@ fn cmd_monitor(dongle: bool, interval: u64) -> Result<()> {
             }
         }
         ticks += 1;
-        if ticks.is_multiple_of(interval.max(1) as u32) {
+        if ticks.is_multiple_of(every) {
             if let Ok((pct, state)) = dev.battery() {
                 println!("battery: {pct}% {state}");
             }
@@ -372,7 +386,13 @@ fn cmd_update(
     let current = dev.firmware_version().ok();
     println!("current firmware version: {}", opt_u32(current));
 
-    let mut cfg = Config::load().unwrap_or_default();
+    let mut cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("config load failed, starting fresh: {e:#}");
+            Config::default()
+        }
+    };
     let known = cfg
         .devices
         .get(&Config::key(vid, pid))
@@ -394,13 +414,21 @@ fn cmd_update(
     if new_ver.is_some() {
         let entry = cfg.device_mut(vid, pid);
         entry.fw_version = new_ver;
-        let _ = cfg.save();
+        if let Err(e) = cfg.save() {
+            log::warn!("saving user config failed: {e:#}");
+        }
     }
     Ok(())
 }
 
 fn cmd_dump(dongle: bool, addr: &str, len: usize) -> Result<()> {
     let addr = parse_u32(addr)?;
+    // guard against runaway reads: each 8-byte chunk costs one exchange
+    // (~50 ms), so a huge length would take hours without feedback.
+    const MAX_DUMP: usize = 1 << 20; // 1 MiB
+    if len > MAX_DUMP {
+        bail!("dump length {len} exceeds 1 MiB");
+    }
     let (mut dev, _name, _vid, _pid) = connect(dongle)?;
     let data = dev.read_region(addr, len)?;
     for (i, chunk) in data.chunks(16).enumerate() {
@@ -417,7 +445,7 @@ fn cmd_dump(dongle: bool, addr: &str, len: usize) -> Result<()> {
             .collect();
         println!(
             "{:04X}  {:<48}  {}",
-            addr + (i * 16) as u32,
+            u64::from(addr) + i as u64 * 16,
             hexstr.join(" "),
             ascii
         );
@@ -429,7 +457,9 @@ fn cmd_config_show() -> Result<()> {
     let path = Config::path().context("no config directory")?;
     match Config::load() {
         Ok(c) => println!("{}", serde_json::to_string_pretty(&c)?),
-        Err(_) => println!("(no config file at {})", path.display()),
+        // a missing file already loads as the default; any error here is a
+        // read/parse failure and must not be reported as "no config file".
+        Err(e) => eprintln!("could not load {}: {e:#}", path.display()),
     }
     Ok(())
 }
@@ -529,25 +559,31 @@ fn field_set(s: &mut Settings, name: &str, value: &str) -> Result<()> {
             }
         }
         "scan" => {
-            // accepts an index 3..6 or a Hz value (1000/2000/4000/8000)
-            if let Ok(hz) = value.parse::<u32>() {
-                let map = [(1000u32, 3u8), (2000, 4), (4000, 5), (8000, 6)];
-                match map.iter().find(|(h, _)| *h == hz) {
-                    Some((_, idx)) => s.scan_rate = *idx,
-                    None => bail!("scan Hz must be 1000/2000/4000/8000"),
-                }
-            } else {
-                let idx: u8 = value
-                    .parse()
-                    .context("scan index 3..6 or Hz 1000/2000/4000/8000")?;
-                if !(3..=6).contains(&idx) {
-                    bail!("scan index must be 3..6");
-                }
-                s.scan_rate = idx;
-            }
+            // accepts an index 3..6 or a Hz value (1000/2000/4000/8000).
+            // The index form must be tried first: "4" also parses as u32
+            // and would fall into the Hz map, which rejects it.
+            let idx: u8 = match value.parse::<u8>() {
+                Ok(i) if (3..=6).contains(&i) => i,
+                _ => match value
+                    .parse::<u32>()
+                    .context("scan index 3..6 or Hz 1000/2000/4000/8000")?
+                {
+                    1000 => 3,
+                    2000 => 4,
+                    4000 => 5,
+                    8000 => 6,
+                    other => {
+                        bail!("scan must be index 3..6 or Hz 1000/2000/4000/8000 (got {other})")
+                    }
+                },
+            };
+            s.scan_rate = idx;
         }
         "lod" => {
             let v: u8 = value.parse().context("level 0..11")?;
+            if v > 11 {
+                bail!("lod must be 0..11 (got {v})");
+            }
             s.lod = v;
         }
         "motion" => s.motion_sync = parse_bool(value)?,
@@ -684,5 +720,34 @@ mod tests {
         assert!(field_set(&mut s, "nope", "1").is_err());
         assert!(field_set(&mut s, "sleep", "0").is_err());
         assert!(field_set(&mut s, "debounce.press", "3").is_err()); // 3 not in table
+    }
+
+    /// H1 regression: the index form ("3".."6") must be accepted even
+    /// though it also parses as u32; the Hz form must keep working.
+    #[test]
+    fn scan_accepts_index_and_hz() {
+        let mut s = Settings::default();
+        field_set(&mut s, "scan", "3").unwrap();
+        assert_eq!(s.scan_rate, 3);
+        field_set(&mut s, "scan", "6").unwrap();
+        assert_eq!(s.scan_rate, 6);
+        field_set(&mut s, "scan", "8000").unwrap();
+        assert_eq!(s.scan_rate, 6);
+        field_set(&mut s, "scan", "1000").unwrap();
+        assert_eq!(s.scan_rate, 3);
+        assert!(field_set(&mut s, "scan", "2").is_err()); // out of index range
+        assert!(field_set(&mut s, "scan", "7").is_err());
+        assert!(field_set(&mut s, "scan", "500").is_err()); // not a known Hz
+        assert!(field_set(&mut s, "scan", "zz").is_err());
+    }
+
+    /// L5 regression: lod must stay inside the documented 0..11 range.
+    #[test]
+    fn lod_range_validated() {
+        let mut s = Settings::default();
+        field_set(&mut s, "lod", "11").unwrap();
+        assert_eq!(s.lod, 11);
+        assert!(field_set(&mut s, "lod", "12").is_err());
+        assert!(field_set(&mut s, "lod", "200").is_err());
     }
 }
