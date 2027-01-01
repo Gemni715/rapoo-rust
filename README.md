@@ -28,8 +28,10 @@ embutido, atualização de firmware e persistência de configurações em JSON.
   (manifest + bin + dat com verificação CRC-32).
 - **Monitor ao vivo** — reports de status empurrados pelo dispositivo
   (conexão, bateria, estágio, polling).
-- **GUI gráfica** — interface egui com leitura/edição de todas as opções,
-  capacidades do modelo, bateria/firmware e botão de firmware de fábrica.
+- **GUI gráfica** — interface egui com tema escuro moderno (cards
+  arredondados, barra lateral de navegação e pills de status ao vivo),
+  leitura/edição de todas as opções, capacidades do modelo,
+  bateria/firmware e botão de firmware de fábrica.
 - **Configurações persistentes** — JSON em `$XDG_CONFIG_HOME/rapoo/config.json`,
   por dispositivo (vid:pid), gravado a cada `set`.
 - **CLI completa** — `list`, `info`, `get`, `set`, `monitor`, `gui`,
