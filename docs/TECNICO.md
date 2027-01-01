@@ -87,13 +87,22 @@ comando). Comportamentos observados e tratados separadamente:
 
 ### Dongle (RF, target 0xA5) — handshake do driver de referência
 
-- Busy (`0x02`) aparece em ~4 ms; um OK só vale **após** busy visto.
+- Busy (`0x02`) aparece em ~0,2–0,5 ms; um OK só vale **após** busy visto.
 - OK sem busy = quadro perdido (a resposta é a do comando anterior) →
-  reenvio (até 4 envios, deadline de 2 s).
+  reenvio (até 4 envios, deadline de 2 s); silêncio total por 100 ms ou
+  busy emperrado por 300 ms também reenviam (o link nunca trava).
+- True-wireless (verificado com o cabo desconectado): fw em ~5 ms,
+  leituras em ~11 ms, bateria em ~94 ms (mouse dormindo demora a
+  responder); o formato de resposta é idêntico ao do cabo
+  `[status, echo×3, data]`.
 - Mesmo busy→OK limpo pode devolver a resposta anterior (~1 em 200):
   leituras usam uma consulta de bateria (cuja resposta nunca se parece
   com uma resposta de bloco, byte 1 ≠ 0) como marcador de stale.
 - Toda escrita é lida de volta e reenviada em divergência.
+- **Corrida de resposta curta**: um OK de bateria atrasado (mouse
+  dormindo, ~94 ms) pode chegar após o busy do quadro seguinte e ser
+  mal atribuído a ele — `read_block` rejeita respostas mais curtas que
+  `4 + length` bytes como stale e repete com marcador (sem panic).
 
 ### Cabo (USB, target 0xFF) — verificado ao vivo
 

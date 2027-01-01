@@ -356,6 +356,12 @@ impl Device {
     pub fn read_block(&mut self, addr: u32, length: usize) -> Result<Vec<u8>> {
         // Reads carry the length in byte 3 with no payload.
         let frame = self.frame_len(protocol::CMD_READ, addr, length as u8);
+        // A valid answer carries status + 3 echo bytes + the payload. A
+        // SHORT answer is a misattributed one — e.g. a delayed battery OK
+        // from the previous exchange landing after this frame's busy marker
+        // (observed on the sleeping wireless mouse, ~94 ms late) — so it is
+        // treated like a stale answer and retried with the marker.
+        let need = 4 + length;
 
         if self.last_resp.is_none() {
             // First exchange of this process: plant a recognisable answer.
@@ -365,7 +371,7 @@ impl Device {
 
         let mut resp = self.request(&frame)?;
         for _ in 0..STALE_RETRIES {
-            if prev.as_deref() != Some(resp.as_slice()) {
+            if resp.len() >= need && prev.as_deref() != Some(resp.as_slice()) {
                 let payload = resp[4..4 + length].to_vec();
                 return Ok(payload);
             }
@@ -378,7 +384,7 @@ impl Device {
                 None => {
                     // No usable marker: settle for two identical reads.
                     let again = self.request(&frame)?;
-                    if again == resp {
+                    if again == resp && resp.len() >= need {
                         return Ok(resp[4..4 + length].to_vec());
                     }
                     prev = Some(resp.clone());
@@ -386,7 +392,7 @@ impl Device {
                 }
             }
         }
-        bail!("device keeps returning stale data for 0x{addr:03X} — retry")
+        bail!("device keeps returning stale or short data for 0x{addr:03X} — retry")
     }
 
     /// Write a block and read it back; resend on mismatch.

@@ -26,7 +26,7 @@ firmware 125, dongle `24ae:1233`).
 |---|---|---|---|
 | Descoberta de dispositivos | varredura HID com vid 24AE | enumeração hidraw + parse do descritor (páginas vendor `0xFF00`/`0xFF0B`) | `list` acha `/dev/hidraw3` |
 | Link cabo (USB) | alvo 0xFF, respostas rápidas | motor dedicado com regra de stale/settle | respostas em ~1–9 ms |
-| Link dongle (RF) | alvo 0xA5, handshake busy→OK | handshake de referência com reenvio | `--dongle` |
+| Link dongle (RF) | alvo 0xA5, handshake busy→OK | handshake de referência com reenvio | true-wireless: `--dongle info` 5/5 + round-trip de escrita |
 | DPI (7 estágios, X e Y) | edição por estágio | leitura/escrita verificada | round-trip `dpi.3` 1200→1300→1200 |
 | Estágio DPI ativo | seleção de estágio | leitura/escrita (base 0 no fio) | `dpi.active` |
 | Polling cabo/sem fio | 125–8000 Hz (tabela do driver) | tabela completa (0x08…0x81) | round-trip `polling.cable` 8000→4000→8000 |
@@ -64,7 +64,8 @@ firmware 125, dongle `24ae:1233`).
 - `rapoo info`: **fw 125, bateria 100% carregando**, settings completos —
   idêntico ao exibido pelo original e às sondas Python.
 - Round-trip de escrita com verificação por leitura:
-  `set dpi.3 1300` → `get dpi.3` = 1300 → `set dpi.3 1200` → 1200.
+  `set dpi.3 1300` → `get dpi.3` = 1300 → `set dpi.3 1200` → 1200
+  (cabo) e o mesmo round-trip via dongle em modo true-wireless.
 - `set polling.cable 4000` → 4000 → restaurado para 8000.
 - `dump 0x880 16` → `82 01 81 FF` (polling cabo 8000 / sem fio 4000) e
   `90 01 20 03` (DPI 400/800) — coerente byte a byte com `get`.
