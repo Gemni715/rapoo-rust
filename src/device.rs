@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 
 use crate::eeprom::{BlockMap, Settings};
-use crate::hidraw::{self, Hidraw, HidrawNode};
+use crate::hidraw::{self, Hidraw, HidrawNode, Transport};
 use crate::protocol::{self, CONN_DONGLE, CONN_WIRED, FRAME_LEN};
 
 /// Exchange timing (seconds), from the reference driver.
@@ -128,9 +128,11 @@ fn wired_accept(busy: bool, before: Option<&[u8]>, resp: &[u8], waited: Duration
     busy || before.is_none_or(|b| b != resp) || waited >= SETTLE
 }
 
-/// One open config interface with the exchange engine.
+/// One open config interface with the exchange engine. The transport is a
+/// trait object so tests can drive the engine with scripted answers
+/// (coverage gap 1); production uses [`crate::hidraw::Hidraw`].
 pub struct Device {
-    hid: Hidraw,
+    hid: Box<dyn Transport>,
     link: Link,
     #[allow(dead_code)] // kept for diagnostics; the GUI shows the catalog name.
     profile_name: String,
@@ -143,12 +145,25 @@ impl Device {
         let hid = Hidraw::open(&found.node.path)
             .with_context(|| format!("opening {}", found.node.path.display()))?;
         Ok(Device {
-            hid,
+            hid: Box::new(hid),
             link: found.link,
             profile_name: profile_name.to_string(),
             last_done: Instant::now() - GAP,
             last_resp: None,
         })
+    }
+
+    /// Test-only: build a device over a scripted transport (coverage gap
+    /// 1). The gap timer starts expired so exchanges do not sleep first.
+    #[cfg(test)]
+    fn for_test(link: Link, hid: Box<dyn Transport>) -> Device {
+        Device {
+            hid,
+            link,
+            profile_name: "test".into(),
+            last_done: Instant::now() - GAP,
+            last_resp: None,
+        }
     }
 
     pub fn path(&self) -> String {
@@ -452,9 +467,13 @@ impl Device {
         self.write_block(addr, &[value])
     }
 
-    /// Read an arbitrary region in 8-byte chunks (like probe3.py).
-    pub fn read_region(&mut self, addr: u32, len: usize) -> Result<Vec<u8>> {
+    /// Read an arbitrary region in 8-byte chunks (like probe3.py). Failed
+    /// chunks are filled with `b'?'` and the number of failures is
+    /// returned, so callers can report an incomplete dump instead of
+    /// presenting unread bytes as valid data (finding B7).
+    pub fn read_region(&mut self, addr: u32, len: usize) -> Result<(Vec<u8>, usize)> {
         let mut out = vec![];
+        let mut failed = 0usize;
         let mut off = 0usize;
         while off < len {
             let chunk = (8).min(len - off);
@@ -468,13 +487,14 @@ impl Device {
             match self.read_block(at, chunk) {
                 Ok(c) => out.extend_from_slice(&c),
                 Err(e) => {
+                    failed += 1;
                     log::warn!("region read at 0x{:03X} failed: {}", at, e);
                     out.extend(std::iter::repeat_n(b'?', chunk));
                 }
             }
             off += chunk;
         }
-        Ok(out)
+        Ok((out, failed))
     }
 
     // ------------------------------------------------------------------
@@ -602,5 +622,156 @@ mod tests {
             &[0x01, 0x02, 0x64],
             SETTLE
         ));
+    }
+
+    // ------------------------------------------------------------------
+    // Mock-transport tests for the exchange engine (coverage gap 1): the
+    // busy->OK handshake, the stale-answer settle window and the give-up
+    // path are pinned without hardware.
+    // ------------------------------------------------------------------
+
+    /// Scripted transport: every `get_report_input` pops one queued
+    /// answer; once the queue is exhausted it replays `idle` (or returns
+    /// empty when there is no idle answer — a deaf device).
+    struct MockTransport {
+        queue: std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>,
+        idle: std::cell::RefCell<Vec<u8>>,
+        path: std::path::PathBuf,
+    }
+
+    impl MockTransport {
+        fn new(answers: Vec<Vec<u8>>) -> Self {
+            MockTransport {
+                queue: std::cell::RefCell::new(answers.into()),
+                idle: std::cell::RefCell::new(vec![]),
+                path: std::path::PathBuf::from("/dev/hidraw-mock"),
+            }
+        }
+
+        /// Answer served forever once the queue runs dry.
+        fn with_idle(mut self, idle: Vec<u8>) -> Self {
+            *self.idle.get_mut() = idle;
+            self
+        }
+    }
+
+    impl Transport for MockTransport {
+        fn get_report_input(&self, _rid: u8, _len: usize) -> std::io::Result<Vec<u8>> {
+            let mut q = self.queue.borrow_mut();
+            if let Some(v) = q.pop_front() {
+                return Ok(v);
+            }
+            Ok(self.idle.borrow().clone())
+        }
+        fn write_output(&self, _rid: u8, _payload: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn read_report(&self, _timeout: Duration) -> std::io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    /// A normal OK answer: status + zero echo + data (the live layout).
+    fn ok_answer(tag: u8) -> Vec<u8> {
+        vec![protocol::ACK_OK, 0, 0, 0, tag]
+    }
+
+    fn read_frame(link: Link) -> [u8; FRAME_LEN] {
+        protocol::build_frame(link.target(), protocol::CMD_READ, 0x600, &[])
+    }
+
+    /// Wired: the first OK that differs from the retained answer is fresh
+    /// and accepted immediately (no busy handshake needed).
+    #[test]
+    fn wired_accepts_first_fresh_ok() {
+        let stale = ok_answer(0xAA);
+        let fresh = ok_answer(0xBB);
+        let t = MockTransport::new(vec![stale, fresh.clone()]);
+        let mut dev = Device::for_test(Link::Wired, Box::new(t));
+        let resp = dev.request(&read_frame(Link::Wired)).unwrap();
+        assert_eq!(resp, fresh);
+        assert_eq!(dev.last_resp, Some(fresh));
+    }
+
+    /// Wired: an OK identical to the retained answer is stale and only
+    /// accepted once the settle window has passed.
+    #[test]
+    fn wired_stale_ok_waits_for_settle() {
+        let same = ok_answer(0xAA);
+        let t = MockTransport::new(vec![same.clone(), same.clone()]).with_idle(same.clone());
+        let mut dev = Device::for_test(Link::Wired, Box::new(t));
+        let t0 = Instant::now();
+        let resp = dev.request(&read_frame(Link::Wired)).unwrap();
+        assert_eq!(resp, same);
+        assert!(
+            t0.elapsed() >= SETTLE,
+            "stale OK must wait the settle window, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// Dongle: busy (0x02) followed by OK is the fresh handshake.
+    #[test]
+    fn dongle_busy_then_ok_is_accepted() {
+        let busy = vec![protocol::ACK_BUSY];
+        let ok = ok_answer(0xAA);
+        let t = MockTransport::new(vec![busy, ok.clone()]);
+        let mut dev = Device::for_test(Link::Dongle, Box::new(t));
+        let resp = dev.request(&read_frame(Link::Dongle)).unwrap();
+        assert_eq!(resp, ok);
+        assert_eq!(dev.last_resp, Some(ok));
+    }
+
+    /// Both links give up after SENDS when the device answers nothing at
+    /// all (asleep / frame lost every time).
+    #[test]
+    fn exchange_gives_up_on_a_deaf_device() {
+        for link in [Link::Wired, Link::Dongle] {
+            let t = MockTransport::new(vec![]); // every answer empty
+            let mut dev = Device::for_test(link, Box::new(t));
+            let t0 = Instant::now();
+            assert!(
+                dev.request(&read_frame(link)).is_err(),
+                "{link:?} must fail"
+            );
+            // at least one ACCEPT window elapsed before giving up
+            assert!(t0.elapsed() >= ACCEPT);
+        }
+    }
+
+    /// B7: `read_region` returns the data plus the number of failed
+    /// chunks; a fully deaf device fails every chunk.
+    #[test]
+    fn read_region_reports_failed_chunks() {
+        // Success path: plant a battery marker, then answer the block read.
+        // Scripted order: battery request consumes [retained, battery-ok],
+        // the block read consumes [retained, data-ok].
+        let retained = vec![0x01u8, 0, 0, 0, 0x00];
+        let battery_ok = vec![0x01u8, 0x02, 100, 0, 0]; // state=charging, 100%
+        let data_ok: Vec<u8> = {
+            let mut v = vec![0x01u8, 0, 0, 0];
+            v.extend(0x11..=0x18);
+            v
+        };
+        let t = MockTransport::new(vec![
+            retained.clone(),
+            battery_ok.clone(),
+            retained.clone(),
+            data_ok.clone(),
+        ]);
+        let mut dev = Device::for_test(Link::Wired, Box::new(t));
+        let (data, failed) = dev.read_region(0x600, 8).unwrap();
+        assert_eq!(failed, 0);
+        assert_eq!(data, data_ok[4..]);
+
+        // Failure path: the block read gets no answer -> one failed chunk.
+        let t = MockTransport::new(vec![retained, battery_ok]); // then empty
+        let mut dev = Device::for_test(Link::Wired, Box::new(t));
+        let (data, failed) = dev.read_region(0x600, 8).unwrap();
+        assert_eq!(failed, 1);
+        assert_eq!(data, vec![b'?'; 8]);
     }
 }

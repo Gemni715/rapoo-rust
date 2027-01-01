@@ -221,6 +221,36 @@ pub struct Hidraw {
     path: PathBuf,
 }
 
+/// Transport abstraction for the config interface, so the exchange engine
+/// in `device.rs` can be exercised against scripted answers without
+/// hardware (coverage gap 1). [`Hidraw`] is the production implementation.
+pub trait Transport: Send {
+    /// GET_REPORT(Input) for a numbered report, with the same report-id
+    /// semantics as [`Hidraw::get_report_input`].
+    fn get_report_input(&self, rid: u8, len: usize) -> io::Result<Vec<u8>>;
+    /// Output report, as [`Hidraw::write_output`].
+    fn write_output(&self, rid: u8, payload: &[u8]) -> io::Result<()>;
+    /// Non-blocking read of a pushed report, as [`Hidraw::read_report`].
+    fn read_report(&self, timeout: Duration) -> io::Result<Option<Vec<u8>>>;
+    /// The underlying node path (diagnostics).
+    fn path(&self) -> &Path;
+}
+
+impl Transport for Hidraw {
+    fn get_report_input(&self, rid: u8, len: usize) -> io::Result<Vec<u8>> {
+        Hidraw::get_report_input(self, rid, len)
+    }
+    fn write_output(&self, rid: u8, payload: &[u8]) -> io::Result<()> {
+        Hidraw::write_output(self, rid, payload)
+    }
+    fn read_report(&self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+        Hidraw::read_report(self, timeout)
+    }
+    fn path(&self) -> &Path {
+        Hidraw::path(self)
+    }
+}
+
 impl Hidraw {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let fd = unsafe {

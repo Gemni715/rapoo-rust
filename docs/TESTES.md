@@ -2,7 +2,7 @@
 
 Ambiente de verificação: Arch/CachyOS, Wayland, mouse Rapoo `24ae:4433`
 (firmware 125) por cabo + dongle `24ae:1233`. Data dos testes ao vivo:
-31/12/2026.
+31/12/2026 (ciclo 1) e 01/01/2027 (ciclo 2, ao final deste relatório).
 
 ## Portões de qualidade (todos verdes)
 
@@ -10,11 +10,11 @@ Ambiente de verificação: Arch/CachyOS, Wayland, mouse Rapoo `24ae:4433`
 |---|---|---|
 | Formatação | `cargo fmt --check` | OK |
 | Lints | `cargo clippy --all-targets --all-features -- -D warnings` | 0 avisos |
-| Testes | `cargo test --all-features` | **43/43** |
+| Testes | `cargo test --all-features` | **61/61** (dev e release) |
 | Build | `cargo build --release --locked` | OK |
 | Ligações | `ldd target/release/rapoo` | apenas `libc`, `libm`, `libgcc_s` (X11/Wayland via dlopen) |
 
-## Testes unitários (43)
+## Testes unitários do ciclo 1 (43)
 
 ### catalog (5)
 - `catalog_loads_with_profiles` — o JSON embutido carrega os 75 perfis.
@@ -171,3 +171,140 @@ antes da implementação Rust; `probe6.py` foi a sondagem definitiva de
 temporização do link cabo que motivou a divisão wired/dongle do motor, e
 `probe11.py` confirmou os formatos/timing das respostas RF em modo
 true-wireless (bateria ~94 ms dormindo, fw ~5 ms, leituras ~11 ms).
+
+---
+
+# Ciclo 2 — otimização + auditorias GUI e backend (01/01/2027)
+
+Objetivo do ciclo: iterar verificação + melhoria até não restarem bugs e
+tudo ficar altamente eficiente/otimizado. Resultado: **30 achados
+corrigidos** (15 GUI + 14 backend das auditorias + 1 achado na
+verificação ao vivo), 3 lacunas de cobertura fechadas, 48 → **61 testes**
+verdes, e ganhos de eficiência medidos abaixo.
+
+## Otimização do build (`[profile.release]`)
+
+| Métrica | Antes | Depois |
+|---|---|---|
+| Binário instalado | 33,3 MB | **18,4 MB** (−45%) |
+| Pacote Arch | 8,2 MB | **6,85 MB** (−16%) |
+| Startup CLI (`--version`) | ~12 ms | **1–7 ms** |
+| CPU idle da GUI | 0,0% | **0,0%** (1 jiffy/10 s) |
+| GUI Private_Dirty | — | **6,3 MB** (RSS ~94 MB; ~84 MB são páginas de arquivo compartilhadas/reclaimáveis) |
+| GUI threads | — | 11 (main + worker `rapoo-device` + sistema) |
+
+`opt-level=3`, `lto="fat"`, `codegen-units=1`, `panic="abort"`,
+`strip=true` — seguro porque o app nunca depende de unwind (zero
+`should_panic`/`catch_unwind`; os 61 testes confirmam). PKGBUILD:
+`CARGO_TARGET_DIR` corrigido para `rapoo-target/` na raiz do repositório
+(gitignored) — artefatos nunca dentro da árvore de código; pacote
+rebuildado e reinstalado (`pacman -U`), `rapoo --version` e `rapoo info`
+verificados no binário instalado.
+
+## Auditoria da GUI — 15 achados (G1–G15), todos corrigidos
+
+| ID | Achado | Correção |
+|---|---|---|
+| G1 | todo I/O de device na thread da UI (cada frame podia bloquear em USB) | worker thread dedicado; dois canais `mpsc`; UI drena outcomes no topo de `ui()` |
+| G2/G14 | catálogo em snake_case; sem faixa de DPI por perfil | chaves camelCase normalizadas; `dpi_range()` por perfil |
+| G3/G10 | erros desenhados após o banner do frame seguinte; `Disconnected` não limpava estado | erros aplicados no mesmo frame; `Disconnected` limpa todo o estado do device |
+| G4 | sem toggle dongle na GUI | `--dongle` vira job de reconexão; link mostrado |
+| G5 | flash mantinha o fd velho e a versão pré-flash | worker reconecta após reboot e relê tudo |
+| G6 | aplicar na GUI não salvava o config | `save_settings_config` espelha o `cmd_set` do CLI |
+| G7 | LOD 0-based na UI | exibição 1-based (índice do array de opções) |
+| G8 | estado de device anterior sobrevivia a reconexão | `Connected` limpa status/progresso/erros |
+| G9 | discovery síncrono no primeiro frame | primeiro frame pinta imediato; discovery assíncrono |
+| G11 | `battery_valid` ignorado em pushes antigos | push 0xBB antigo marcado válido (`battery_valid == 0`) |
+| G12 | catálogo re-parseado por frame; pacote clonado | cache do catálogo por processo; `Arc<FirmwarePackage>` |
+| G13 | `Spinner`/`ProgressBar` animados forçavam 60 fps | repaint sob demanda: 50 ms com job em voo, 1 s na aba Status, nada em idle |
+| G15 | Apply habilitado sem device | Apply desabilitado sem conexão |
+
+## Auditoria do backend — 14 achados (B1–B14), todos LOW, todos corrigidos
+
+| ID | Arquivo | Achado | Correção |
+|---|---|---|---|
+| B1 | `protocol.rs` | byte de comprimento excedia o payload real (> 24 B truncado, byte mentia) | `n` calculado antes de `f[3]`; teste de regressão |
+| B2 | `protocol.rs` | eco das respostas é **zero** ao vivo; `echo_matches` modelava eco não-zero (código morto, modelo errado) | doc corrigido; `echo_matches` removido; fixtures com eco zero |
+| B3 | `firmware.rs` | `wait_status(expected)` com parâmetro vestigial (sempre 0) | parâmetro removido; conjunto aceito `{0x00 idle, 0x01 done}` documentado |
+| B4 | `config.rs` | `exists()` antes de `read` = TOCTOU redundante | `load_from(path)`: `ErrorKind::NotFound` → default; resto → erro |
+| B5 | `main.rs` | `cmd_update`: `?` na reconexão fazia flash **bem-sucedido** sair ≠ 0 e pulava o save; fw_version salvo sob a identidade pré-flash | reconexão best-effort; exit 0 no flash ok; save sob a identidade **reconectada** (PID pode mudar) |
+| B6 | `device.rs` | (resolvido no ciclo 1, em voo) | — |
+| B7 | `device.rs`/`main.rs` | `read_region` preenchia `?` em silêncio; `cmd_dump` exit 0 com dados ilegíveis | contagem de chunks falhos; aviso `N/M chunks unreadable`; bail se **todos** falharem |
+| B8 | `eeprom.rs` | atribuição morta `glass_mode = false` (sobrescrita na linha seguinte); doc do bloco ANGLE errada | removida; doc `[1]=glass, [2..3]=?` |
+| B9 | `config.rs`/`eeprom.rs` | campo morto `DeviceConfig.profile` (nunca lido/escrito); doc decía que offsets são relativos ao perfil ativo | campo removido (serde ignora chaves antigas); doc: alvos são endereços **absolutos do perfil 0** (sondagem ao vivo: perfil 0 responde, 1 não, 2 = 0xFF) |
+| B10 | `main.rs` | `config-show` mascarava erro de load como exit 0 | erro propagado (`?`) → exit ≠ 0 em config corrompido |
+| B11 | `main.rs` | `trailing_var_arg` do `Get` engolia `--json` no fim (`rapoo get dpi.1 --json`) | helper testável `split_trailing_json`; ambas as ordens funcionam |
+| B12 | `main.rs` | `--interval 0` aceito; erros de parse sem contexto; `--dir` sem `--list` silencioso | clap `.range(1..)`; `.with_context` com o input; aviso explícito |
+| B13/B14 | `gui.rs` | `Flashed { connected }` não carregava a identidade pós-flash; UI mantinha estado pré-flash (baseline stale para o próximo apply) | outcome único `Flashed { fw_version, reconnected: Option<FlashReconnect> }`: `Some` adota identidade+fresh read; `None` limpa todo o estado |
+
+## Lacunas de cobertura fechadas (gap 1–3)
+
+- **Gap 1** — transporte simulado: trait `Transport` (`hidraw.rs`) +
+  `MockTransport` scriptado; o motor de exchange é testado **sem hardware**:
+  handshake busy→OK (dongle), OK fresco aceito (cabo), janela de settle
+  para OK idêntico, give-up após SENDS nos dois links, contagem de chunks
+  falhos em `read_region`.
+- **Gap 2** — `apply_outcome` extraído do `drain_outcomes`: outcomes
+  sintéticos testam `Disconnected` (limpa tudo + registra erro),
+  `Flashed` com reconexão (adopta identidade nova + settings frescos) e sem
+  reconexão (limpa tudo), e contabilidade de `in_flight` (só outcomes
+  terminais completam job).
+- **Gap 3** — `Config::load_from`: arquivo ausente → default; JSON
+  corrompido → erro; JSON parcial → defaults serde; `{}` → vazio.
+
+## Testes novos do ciclo 2
+
+A **auditoria da GUI** (primeira metade do ciclo) elevou **43 → 48**:
+novos `worker_answers_connect`, `save_to_writes_atomically`,
+`old_battery_push_is_valid` (G11), `dpi_range_parses` (G14) e
+`camel_case_keys_populate_all_fields` (G2); `lod_label_fallback` →
+`lod_label_is_one_based` (G7). A **auditoria do backend** somou os 13
+abaixo (**48 → 61**):
+
+- device (5): `wired_accepts_first_fresh_ok`, `wired_stale_ok_waits_for_settle`,
+  `dongle_busy_then_ok_is_accepted`, `exchange_gives_up_on_a_deaf_device`,
+  `read_region_reports_failed_chunks`.
+- gui (4): `disconnected_clears_all_state`,
+  `flashed_reconnected_applies_fresh_identity`,
+  `flashed_without_reconnect_clears_state`,
+  `in_flight_counts_only_terminal_outcomes` (+ `worker_answers_connect` e
+  `lod_label_is_one_based` renomeados/atualizados do ciclo 1).
+- config (2): `load_from_missing_file_is_default`,
+  `load_from_corrupt_and_partial_files` (+ `save_to_writes_atomically`).
+- cli (2): `trailing_json_flag_is_split_out`, `parse_u32_errors_carry_context`.
+- protocol (1): `oversize_payload_clamps_length_byte` (B1); fixtures B2
+  corrigidos; `echo_check` removido (modelo errado).
+
+**Total: 61/61 verdes em `cargo test` e `cargo test --release`.**
+
+## Verificação ao vivo do novo binário (01/01/2027)
+
+| Comando | Resultado |
+|---|---|
+| `rapoo info` | fw 125, bateria 100% carregando, settings completos — 0,50 s |
+| `rapoo get` | todos os campos idênticos ao ciclo 1 |
+| `rapoo get dpi.1 --json` / `rapoo get --json dpi.active` | JSON válido nas duas ordens (B11) |
+| `rapoo set scan 4` → `get` → `set scan 3` → `get` | round-trip com 1 block write, config salvo |
+| `rapoo dump 0x880 4` | `82 03 81 FF`, 0 chunks falhados, sem aviso (B7) |
+| `rapoo dump 0x880 zz` | `invalid value 'zz'`, exit 2 (B12) |
+| `rapoo update --dir /tmp` | `warning: --dir only applies with --list` + exit 1 (B12) |
+| `rapoo config-show` | JSON válido (entrada 24ae:1233 presente) |
+| `rapoo list` | 2 nós 4433 (hidraw2/3), reports completos |
+| GUI (novo binário) | 0% CPU idle, 11 threads, Private_Dirty 6,3 MB, worker `rapoo-device` dedicado confirmado em `/proc/<pid>/task` |
+
+## Robustez (confirmada no ciclo 2)
+
+- Motor de exchange com transporte simulado: os quatro caminhos
+  (cabo fresco, cabo stale+settle, dongle busy→OK, surdo) comportam-se
+  exatamente como documentado, sem hardware.
+- `read_region` em device surdo: 1 chunk falho → `?` + contagem; em
+  `cmd_dump`, todos falhos → bail com mensagem clara (B7).
+- Flash na GUI: outcome único terminal; UI adota identidade reconectada ou
+  limpa tudo — nenhum estado pré-flash sobrevive (B13/B14).
+- Config corrompido: `config-show` sai ≠ 0; GUI/CLI degradam com aviso
+  (B4/B10).
+- **SIGPIPE ao vivo**: `rapoo info | head` (e qualquer pipe fechado)
+  panicava com "broken pipe" sob `panic=abort`. `main` agora restaura
+  `SIGPIPE → SIG_DFL` (libc): o processo morre quieto com exit 141, como
+  qualquer ferramenta Unix. Verificado: `rapoo list | head` → exit 141
+  sem panic.

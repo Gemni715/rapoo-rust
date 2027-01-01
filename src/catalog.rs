@@ -15,7 +15,14 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// One known device model.
+///
+/// The catalog JSON was extracted from the Windows app and uses camelCase
+/// keys (`wiredPids`, `donglePids`, `configVersion`, `defaultConfig`); the
+/// rename keeps the multi-word fields populated (finding G2 — without it
+/// they silently fell back to `#[serde(default)]` and the Device page,
+/// factory DPI and keyboard detection degraded).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeviceProfile {
     /// Human-readable model name, e.g. "VT1PRO MAX HSDM".
     pub name: String,
@@ -182,6 +189,15 @@ impl DeviceProfile {
             .unwrap_or_default()
     }
 
+    /// Per-model DPI limits from the capability JSON, `(min, max)`, e.g.
+    /// (50, 26000). `None` when the catalog carries no limits for the model.
+    pub fn dpi_range(&self) -> Option<(u32, u32)> {
+        let dpi = self.capability.get("dpi")?;
+        let min = dpi.get("minValue").and_then(Value::as_u64)? as u32;
+        let max = dpi.get("maxValue").and_then(Value::as_u64)? as u32;
+        (min <= max && min >= 1).then_some((min, max))
+    }
+
     /// Factory DPI stages (x, y, enabled) from the default config, if any.
     pub fn factory_dpi(&self) -> Vec<(u32, u32, bool)> {
         self.default_config
@@ -294,6 +310,37 @@ mod tests {
         let p = c.resolve(0x24AE, 0x4433); // newer model, not in v1.6.29 catalog
         assert!(p.name.contains("4433"));
         assert!(p.pids.contains(&0x4433));
+    }
+
+    /// G2 regression: the catalog JSON is camelCase; the multi-word fields
+    /// must populate instead of silently defaulting.
+    #[test]
+    fn camel_case_keys_populate_all_fields() {
+        let c = Catalog::load().unwrap();
+        let p = c.find(0x24AE, 0x4402).expect("VT0PRO 4K wired pid");
+        assert_eq!(p.config_version, Some(2), "configVersion must parse");
+        assert!(p.is_wired_pid(0x4402), "wiredPids must parse");
+        assert!(
+            p.default_config.get("dpi").is_some(),
+            "defaultConfig must parse"
+        );
+        // at least one model must describe dongle PIDs
+        assert!(
+            c.profiles.iter().any(|p| !p.dongle_pids.is_empty()),
+            "some profile must carry donglePids"
+        );
+    }
+
+    /// G14 support: per-model DPI slider limits parse from capability.
+    #[test]
+    fn dpi_range_parses() {
+        let c = Catalog::load().unwrap();
+        let p = c.find(0x24AE, 0x4402).unwrap();
+        let (min, max) = p.dpi_range().expect("VT0PRO 4K has dpi limits");
+        assert_eq!((min, max), (50, 26000));
+        // an unknown model has no limits (generic mode)
+        let g = c.generic(0x24AE, 0x4433);
+        assert!(g.dpi_range().is_none());
     }
 
     #[test]

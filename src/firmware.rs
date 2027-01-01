@@ -173,6 +173,17 @@ fn find_fw_node(vid: u16, pid: u16) -> Result<PathBuf> {
 /// 3. status polled on `0x2C` (`[status, seq u16le, ...]`, status 0x01 = ok);
 /// 4. `0x2D` end command with the CRC-32.
 pub fn flash(dev: &mut Device, pkg: &FirmwarePackage) -> Result<()> {
+    flash_with(dev, pkg, &mut |_, _| {})
+}
+
+/// As [`flash`], additionally reporting chunk progress as `(done, total)`
+/// after every chunk — used by the GUI worker to drive a progress bar off
+/// the UI thread (finding G5).
+pub fn flash_with(
+    dev: &mut Device,
+    pkg: &FirmwarePackage,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<()> {
     let vid = 0x24AEu16;
     let pid = dev_pid(dev)?;
     let fw_path = find_fw_node(vid, pid)?;
@@ -192,7 +203,7 @@ pub fn flash(dev: &mut Device, pkg: &FirmwarePackage) -> Result<()> {
     cmd[5..9].copy_from_slice(&crc.to_le_bytes());
     fw.write_output(FW_RID_CMD, &cmd)
         .context("sending FW start")?;
-    wait_status(&fw, 0)?;
+    wait_status(&fw)?;
 
     // 2) chunks
     let total = pkg.bin.len().div_ceil(FW_CHUNK);
@@ -205,6 +216,7 @@ pub fn flash(dev: &mut Device, pkg: &FirmwarePackage) -> Result<()> {
         payload[4..4 + chunk.len()].copy_from_slice(chunk);
         fw.write_output(FW_RID_DATA, &payload)
             .with_context(|| format!("sending chunk {}/{}", i + 1, total))?;
+        progress(i + 1, total);
         // Light pacing: the device needs time to commit each chunk.
         std::thread::sleep(Duration::from_millis(4));
         if i % 64 == 63 {
@@ -218,7 +230,7 @@ pub fn flash(dev: &mut Device, pkg: &FirmwarePackage) -> Result<()> {
     cmd[1..5].copy_from_slice(&crc.to_le_bytes());
     fw.write_output(FW_RID_CMD, &cmd)
         .context("sending FW end")?;
-    wait_status(&fw, 0)?;
+    wait_status(&fw)?;
 
     log::info!(
         "transfer complete in {:.1}s — device rebooting",
@@ -240,12 +252,17 @@ fn status_from(buf: &[u8]) -> Option<u8> {
     b.first().copied()
 }
 
-fn wait_status(fw: &Hidraw, expected: u8) -> Result<()> {
+/// Wait for the firmware interface to accept a step. The live device
+/// answers `0x01` (done) or `0x00` (idle — it reports this between steps),
+/// so both count as success; `0x02` is busy and `anything else` is an
+/// error (finding B3 — the old `expected` parameter was always 0, which
+/// made the accepted set implicit).
+fn wait_status(fw: &Hidraw) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Ok(buf) = fw.get_report_input(FW_RID_STATUS, FW_CMD_LEN) {
             if let Some(status) = status_from(&buf) {
-                if status == expected || status == 0x01 {
+                if status == 0x00 || status == 0x01 {
                     return Ok(());
                 }
                 if status != 0x02 {

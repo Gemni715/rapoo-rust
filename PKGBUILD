@@ -17,7 +17,9 @@ source=()
 
 build() {
     cd "$startdir"
-    export CARGO_TARGET_DIR="$srcdir/rapoo-target"
+    # $srcdir is <repo>/src (no source array), so artifacts go to the repo
+    # root's gitignored rapoo-target/ — never inside the source tree.
+    export CARGO_TARGET_DIR="$srcdir/../rapoo-target"
     # rust-lld cannot link the LTO IR objects that cc-based build scripts
     # (zstd-sys) archive with -flto=auto; strip the LTO flags for the C
     # compilation of dependencies. Rust codegen is unaffected, so the
@@ -31,7 +33,7 @@ build() {
 }
 
 package() {
-    install -Dm755 "$srcdir/rapoo-target/release/rapoo" \
+    install -Dm755 "$srcdir/../rapoo-target/release/rapoo" \
         "$pkgdir/usr/bin/rapoo"
     install -Dm644 "$startdir/packaging/99-rapoo.rules" \
         "$pkgdir/etc/udev/rules.d/99-rapoo.rules"

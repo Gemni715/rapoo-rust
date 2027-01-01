@@ -1,10 +1,13 @@
 //! Virtual EEPROM memory map and the typed `Settings` view over it.
 //!
-//! Settings live in up to 8 profiles (base 0x600, +1024 bytes each). All
-//! offsets below are relative to the active profile's base unless marked
-//! GLOBAL. The block addresses/lengths are exactly the ones the Windows
-//! driver 1.6.29 uses for read-modify-write, so unknown neighbour bytes are
-//! preserved on every write.
+//! Settings live in up to 8 profiles (base 0x600, +1024 bytes each). This
+//! port reads and writes profile 0's absolute addresses (base 0x600) —
+//! live probes show profile 1 does not answer and profile 2 reads all
+//! 0xFF, so per-profile storage exists on the hardware but the Windows
+//! driver itself targets profile 0. Offsets below are relative to 0x600
+//! unless marked GLOBAL. The block addresses/lengths are exactly the ones
+//! the Windows driver 1.6.29 uses for read-modify-write, so unknown
+//! neighbour bytes are preserved on every write.
 
 /// Base address of profile 0.
 pub const PROFILE0_BASE: u32 = 0x600;
@@ -46,7 +49,8 @@ pub const LEN_DPI_CUR: usize = 4;
 pub const ADDR_TIMING: u32 = 0x8C0;
 pub const LEN_TIMING: usize = 4;
 
-/// 0x8C4 (off 708..711): [0]=sensor angle (signed), [1..3]=?
+/// 0x8C4 (off 708..711): [0]=sensor angle (signed), [1]=glass tracking,
+/// [2..3]=?
 pub const ADDR_ANGLE: u32 = 0x8C4;
 pub const LEN_ANGLE: usize = 4;
 
@@ -165,7 +169,6 @@ impl Settings {
         s.corrugation = timing[3] & 0x02 == 0;
 
         s.sensor_angle = blocks[ADDR_ANGLE][0] as i8;
-        s.glass_mode = false; // offset 709 lives inside the ANGLE block [1]
         s.glass_mode = blocks[ADDR_ANGLE][1] != 0;
 
         s

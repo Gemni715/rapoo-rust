@@ -69,8 +69,8 @@ enum Cmd {
     },
     /// Live-monitor pushed status reports (Ctrl-C to stop).
     Monitor {
-        /// Refresh interval in seconds for on-demand queries.
-        #[arg(long, default_value_t = 5)]
+        /// Refresh interval in seconds for on-demand queries (1 or more).
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
         interval: u64,
     },
     /// Open the graphical interface.
@@ -101,6 +101,12 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
+    // Restore SIGPIPE's default disposition. Rust's std sets it to
+    // SIG_IGN, so `rapoo list | head` would panic with "broken pipe"
+    // instead of dying quietly on SIGPIPE (exit 141) like any Unix tool.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     env_logger::init();
     let cli = Cli::parse();
     match run(cli) {
@@ -121,10 +127,15 @@ fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::List => cmd_list(),
         Cmd::Info { json } => cmd_info(cli.dongle, json),
-        Cmd::Get { fields, json } => cmd_get(cli.dongle, &fields, json),
+        Cmd::Get { fields, json } => {
+            // `trailing_var_arg` swallows a `--json` placed after the field
+            // names (finding B11); split it back out so both orders work.
+            let (fields, json) = split_trailing_json(fields, json);
+            cmd_get(cli.dongle, &fields, json)
+        }
         Cmd::Set { field, value } => cmd_set(cli.dongle, &field, &value),
         Cmd::Monitor { interval } => cmd_monitor(cli.dongle, interval),
-        Cmd::Gui => gui::run().map_err(|e| anyhow::anyhow!("gui: {e}")),
+        Cmd::Gui => gui::run(cli.dongle).map_err(|e| anyhow::anyhow!("gui: {e}")),
         Cmd::Update {
             package,
             list,
@@ -143,6 +154,17 @@ fn connect(dongle: bool) -> Result<(Device, String, u16, u16)> {
     let profile = catalog.resolve(found.node.vid, found.node.pid);
     let dev = Device::open(&found, &profile.name)?;
     Ok((dev, profile.name, found.node.vid, found.node.pid))
+}
+
+/// `Get`'s `trailing_var_arg` swallows a `--json` placed after the field
+/// names (`rapoo get dpi.1 --json`); split it back out so both orders work
+/// (finding B11).
+fn split_trailing_json(mut fields: Vec<String>, mut json: bool) -> (Vec<String>, bool) {
+    if fields.iter().any(|f| f == "--json") {
+        fields.retain(|f| f != "--json");
+        json = true;
+    }
+    (fields, json)
 }
 
 // ---------------------------------------------------------------------------
@@ -378,6 +400,10 @@ fn cmd_update(
         return Ok(());
     }
 
+    if dir.is_some() {
+        eprintln!("warning: --dir only applies with --list — ignoring");
+    }
+
     let package = package.context("provide a package zip (or --list to scan)")?;
     let pkg = FirmwarePackage::parse(&package)?;
     println!("package: {}", pkg.describe());
@@ -406,14 +432,29 @@ fn cmd_update(
     }
 
     firmware::flash(&mut dev, &pkg)?;
-    // re-connect after the device reboots into the new firmware
+    // The device reboots into the new firmware. Reconnecting is best
+    // effort (finding B5): a hard `?` here made a *successful* flash exit
+    // non-zero and skipped the config save, so the next run saw the old
+    // version and reflashed the same package.
     std::thread::sleep(std::time::Duration::from_secs(3));
-    let (mut dev2, _n2, _v2, _p2) = connect(dongle)?;
-    let new_ver = dev2.firmware_version().ok();
-    println!("firmware version after update: {}", opt_u32(new_ver));
-    if new_ver.is_some() {
-        let entry = cfg.device_mut(vid, pid);
-        entry.fw_version = new_ver;
+    let mut saved_version = false;
+    match connect(dongle) {
+        Ok((mut dev2, _n2, v2, p2)) => {
+            let new_ver = dev2.firmware_version().ok();
+            println!("firmware version after update: {}", opt_u32(new_ver));
+            if let Some(v) = new_ver {
+                // Key by the *reconnected* identity: a firmware update can
+                // change the PID (finding B5).
+                cfg.device_mut(v2, p2).fw_version = Some(v);
+                saved_version = true;
+            }
+        }
+        Err(e) => {
+            println!("flash complete, but the device did not re-enumerate: {e:#}");
+            println!("replug it and run `rapoo info` to confirm the new version");
+        }
+    }
+    if saved_version {
         if let Err(e) = cfg.save() {
             log::warn!("saving user config failed: {e:#}");
         }
@@ -430,7 +471,15 @@ fn cmd_dump(dongle: bool, addr: &str, len: usize) -> Result<()> {
         bail!("dump length {len} exceeds 1 MiB");
     }
     let (mut dev, _name, _vid, _pid) = connect(dongle)?;
-    let data = dev.read_region(addr, len)?;
+    let (data, failed) = dev.read_region(addr, len)?;
+    let chunks = data.len().div_ceil(8);
+    if failed == chunks {
+        bail!("all {chunks} region chunks failed to read — device asleep? move it / replug");
+    }
+    if failed > 0 {
+        // Never present unread chunks as valid data (finding B7).
+        eprintln!("warning: {failed}/{chunks} chunks unreadable (shown as '?')");
+    }
     for (i, chunk) in data.chunks(16).enumerate() {
         let hexstr: Vec<String> = chunk.iter().map(|b| format!("{:02X}", b)).collect();
         let ascii: String = chunk
@@ -455,12 +504,11 @@ fn cmd_dump(dongle: bool, addr: &str, len: usize) -> Result<()> {
 
 fn cmd_config_show() -> Result<()> {
     let path = Config::path().context("no config directory")?;
-    match Config::load() {
-        Ok(c) => println!("{}", serde_json::to_string_pretty(&c)?),
-        // a missing file already loads as the default; any error here is a
-        // read/parse failure and must not be reported as "no config file".
-        Err(e) => eprintln!("could not load {}: {e:#}", path.display()),
-    }
+    // Propagate load errors (finding B10 — a corrupt config must exit
+    // non-zero so scripts can detect it). A missing file loads as the
+    // default and exits 0.
+    let c = Config::load().with_context(|| format!("loading {}", path.display()))?;
+    println!("{}", serde_json::to_string_pretty(&c)?);
     Ok(())
 }
 
@@ -657,10 +705,13 @@ fn opt_u32(v: Option<u32>) -> String {
 }
 
 fn parse_u32(s: &str) -> Result<u32> {
+    // Carry the argument in the error (finding B12 — a bare "invalid digit
+    // found in string" did not say which input failed).
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        Ok(u32::from_str_radix(hex, 16)?)
+        u32::from_str_radix(hex, 16).with_context(|| format!("parsing address {s:?}"))
     } else {
-        Ok(s.parse()?)
+        s.parse::<u32>()
+            .with_context(|| format!("parsing address {s:?}"))
     }
 }
 
@@ -749,5 +800,32 @@ mod tests {
         assert_eq!(s.lod, 11);
         assert!(field_set(&mut s, "lod", "12").is_err());
         assert!(field_set(&mut s, "lod", "200").is_err());
+    }
+
+    /// B11 regression: a trailing `--json` swallowed by `trailing_var_arg`
+    /// must be split back out so `rapoo get dpi.1 --json` works.
+    #[test]
+    fn trailing_json_flag_is_split_out() {
+        let (fields, json) = split_trailing_json(vec!["dpi.1".into(), "--json".into()], false);
+        assert_eq!(fields, vec!["dpi.1".to_string()]);
+        assert!(json);
+        // already-first `--json` stays untouched
+        let (fields, json) = split_trailing_json(vec!["dpi.1".into()], true);
+        assert_eq!(fields, vec!["dpi.1".to_string()]);
+        assert!(json);
+        // no flag at all
+        let (fields, json) = split_trailing_json(vec![], false);
+        assert!(fields.is_empty());
+        assert!(!json);
+    }
+
+    /// B12: parse errors carry the offending argument.
+    #[test]
+    fn parse_u32_errors_carry_context() {
+        let err = parse_u32("zz").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("zz"),
+            "error must name the input: {err:#}"
+        );
     }
 }

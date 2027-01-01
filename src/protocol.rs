@@ -62,15 +62,18 @@ pub fn code_to_hz(code: u8) -> Option<u32> {
     POLL_RATES.iter().find(|(_, c)| *c == code).map(|(h, _)| *h)
 }
 
-/// Build a 32-byte command frame (report id included).
+/// Build a 32-byte command frame (report id included). Payloads longer than
+/// [`MAX_PAYLOAD`] are truncated, and the length byte reflects what is
+/// actually on the wire (finding B1 — it used to be written before the
+/// clamp, overstating the payload).
 pub fn build_frame(target: u8, cmd: u8, addr: u32, data: &[u8]) -> [u8; FRAME_LEN] {
     let mut f = [0u8; FRAME_LEN];
     f[0] = RID;
     f[1] = target;
     f[2] = cmd;
-    f[3] = data.len() as u8;
-    f[4..8].copy_from_slice(&addr.to_le_bytes());
     let n = data.len().min(MAX_PAYLOAD);
+    f[3] = n as u8;
+    f[4..8].copy_from_slice(&addr.to_le_bytes());
     f[8..8 + n].copy_from_slice(&data[..n]);
     f
 }
@@ -113,8 +116,11 @@ pub fn parse_answer(buf: &[u8]) -> Answer {
     match b[0] {
         ACK_BUSY => Answer::Busy,
         ACK_OK => Answer::Ok {
-            // a normal answer is [status, echo×3, data]; tolerate short
-            // ones instead of panicking on `b[4..]`.
+            // A normal answer is [status, echo x3, data]. On this device
+            // family the echo bytes are zero (live-verified), so the echo
+            // is not usable for staleness detection — device.rs compares
+            // whole answers instead (finding B2). Short answers are
+            // tolerated instead of panicking on `b[4..]`.
             payload: if b.len() >= 4 {
                 b[4..].to_vec()
             } else {
@@ -123,14 +129,6 @@ pub fn parse_answer(buf: &[u8]) -> Answer {
         },
         other => Answer::Other(other),
     }
-}
-
-/// True when the answer's echo fields match the request that produced it.
-/// Echo = [target, opcode, length]; a mismatch means a stale answer.
-#[allow(dead_code)] // kept for stale-detection API; read_block compares whole answers.
-pub fn echo_matches(answer: &[u8], target: u8, cmd: u8, len: usize) -> bool {
-    // answer without report id: [status, target, cmd, len, data...]
-    answer.len() >= 4 && answer[1] == target && answer[2] == cmd && answer[3] as usize == len
 }
 
 // --------------------------------------------------------------------------
@@ -212,7 +210,11 @@ impl StatusReport {
                 // first non-zero payload byte (heuristic, marked experimental).
                 if rid == STATUS_REPORT_OLD && !payload.is_empty() {
                     r.battery_pct = payload[0].min(100);
-                    r.battery_valid = 1; // treat as valid push
+                    // 0 = valid, the same convention as the 0x07 layout
+                    // (finding G11 — the GUI renders `battery_valid == 0`
+                    // as a valid level, so marking this 1 made every old
+                    // push render as "stale").
+                    r.battery_valid = 0;
                 }
             }
         }
@@ -247,10 +249,23 @@ mod tests {
         assert!(f[10..].iter().all(|&b| b == 0));
     }
 
+    /// B1 regression: the length byte must reflect the truncated payload,
+    /// not the full input length.
+    #[test]
+    fn oversize_payload_clamps_length_byte() {
+        let big = [0xAAu8; MAX_PAYLOAD + 6];
+        let f = build_frame(CONN_WIRED, CMD_WRITE, 0x600, &big);
+        assert_eq!(f[3] as usize, MAX_PAYLOAD);
+        assert_eq!(f[8..8 + MAX_PAYLOAD], big[..MAX_PAYLOAD]);
+        assert!(f[8 + MAX_PAYLOAD..].iter().all(|&b| b == 0));
+    }
+
     #[test]
     fn parses_ok_answer_without_report_id() {
-        // [status, echo target, echo cmd, echo len, data...]
-        let buf = [0x01u8, 0xFF, 0xA4, 4, 0x11, 0x22, 0x33, 0x44];
+        // [status, echo x3, data...] — the echo bytes are zero on this
+        // device family (finding B2: the old fixture modelled a non-zero
+        // echo that the hardware never sends).
+        let buf = [0x01u8, 0, 0, 0, 0x11, 0x22, 0x33, 0x44];
         match parse_answer(&buf) {
             Answer::Ok { payload } => assert_eq!(payload, [0x11, 0x22, 0x33, 0x44]),
             _ => panic!("expected Ok"),
@@ -260,7 +275,7 @@ mod tests {
     #[test]
     fn parses_ok_answer_with_report_id_prefix() {
         let mut buf = vec![RID];
-        buf.extend([0x01u8, 0xA5, 0xAA, 0, 0x64, 0x02]);
+        buf.extend([0x01u8, 0, 0, 0, 0x64, 0x02]);
         match parse_answer(&buf) {
             Answer::Ok { payload } => assert_eq!(payload, [0x64, 0x02]),
             _ => panic!("expected Ok"),
@@ -327,10 +342,12 @@ mod tests {
         assert_eq!(r.polling_code, 0x82);
     }
 
+    /// G11 regression: old-generation 0xBB pushes must be marked valid
+    /// (`battery_valid == 0`), matching the struct contract and the GUI.
     #[test]
-    fn echo_check() {
-        let ans = [0x01u8, 0xFF, 0xA4, 4];
-        assert!(echo_matches(&ans, 0xFF, 0xA4, 4));
-        assert!(!echo_matches(&ans, 0xA5, 0xA4, 4));
+    fn old_battery_push_is_valid() {
+        let r = StatusReport::parse(STATUS_REPORT_OLD, &[87]);
+        assert_eq!(r.battery_pct, 87);
+        assert_eq!(r.battery_valid, 0);
     }
 }

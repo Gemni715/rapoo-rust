@@ -13,14 +13,14 @@ use serde::{Deserialize, Serialize};
 use crate::eeprom::Settings;
 
 /// Per-device saved configuration.
+///
+/// (The old `profile` field was never written nor read — the port targets
+/// profile 0's absolute addresses, documented in `eeprom.rs`; finding B9.)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeviceConfig {
     /// Model name at save time (for display).
     #[serde(default)]
     pub name: String,
-    /// Onboard profile index the settings belong to (0-based).
-    #[serde(default)]
-    pub profile: u32,
     /// Last saved settings snapshot.
     #[serde(default)]
     pub settings: Settings,
@@ -46,11 +46,21 @@ impl Config {
     /// Load, or an empty default when the file does not exist yet.
     pub fn load() -> Result<Config> {
         let path = Self::path().context("no config directory found")?;
-        if !path.exists() {
-            return Ok(Config::default());
-        }
-        let raw =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        Self::load_from(&path)
+    }
+
+    /// Load from an explicit path. A missing file yields the default
+    /// config; a corrupt or unreadable file is an error so callers decide
+    /// how to degrade (finding B4 — the old `exists()` pre-check was a
+    /// redundant TOCTOU; the read itself now decides).
+    pub fn load_from(path: &std::path::Path) -> Result<Config> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Config::default());
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
         let cfg: Config =
             serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
         Ok(cfg)
@@ -59,11 +69,20 @@ impl Config {
     /// Write the file, creating the directory if needed.
     pub fn save(&self) -> Result<()> {
         let path = Self::path().context("no config directory found")?;
+        self.save_to(&path)
+    }
+
+    /// Write to an explicit path atomically: serialize to a temp file, then
+    /// rename over the target. `rename` is atomic within one filesystem, so
+    /// a crash or power loss mid-write can never corrupt an existing config.
+    pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         let raw = serde_json::to_string_pretty(self)?;
-        fs::write(&path, raw).with_context(|| format!("writing {}", path.display()))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &raw).with_context(|| format!("writing {}", tmp.display()))?;
+        fs::rename(&tmp, path).with_context(|| format!("installing {}", path.display()))?;
         Ok(())
     }
 
@@ -103,5 +122,66 @@ mod tests {
     fn empty_config_has_no_devices() {
         let c = Config::default();
         assert!(c.devices.is_empty());
+    }
+
+    /// Atomic save: content lands intact and the temp file is renamed away
+    /// (no leftover, no partial write visible under the final name).
+    #[test]
+    fn save_to_writes_atomically() {
+        let dir = std::env::temp_dir().join("rapoo-config-test");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let mut c = Config::default();
+        c.device_mut(0x24AE, 0x4433).name = "atomic".into();
+        c.save_to(&path).unwrap();
+        let back: Config = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.devices["24ae:4433"].name, "atomic");
+        // the temp file must be gone (renamed over the target)
+        assert!(!path.with_extension("json.tmp").exists());
+        // overwriting an existing config works too
+        c.device_mut(0x24AE, 0x4433).name = "atomic2".into();
+        c.save_to(&path).unwrap();
+        let back: Config = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.devices["24ae:4433"].name, "atomic2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A missing config file loads as the default (no error).
+    #[test]
+    fn load_from_missing_file_is_default() {
+        let c = Config::load_from(std::path::Path::new("/nonexistent/rapoo/config.json")).unwrap();
+        assert!(c.devices.is_empty());
+    }
+
+    /// Coverage gap 3: a corrupt config is an error (so `rapoo config-show`
+    /// can exit non-zero), while a partial JSON falls back to the serde
+    /// defaults — the path `cmd_set` and the GUI apply rely on.
+    #[test]
+    fn load_from_corrupt_and_partial_files() {
+        let dir = std::env::temp_dir().join("rapoo-config-load-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        fs::write(&path, "{ not json at all").unwrap();
+        assert!(Config::load_from(&path).is_err(), "corrupt JSON must fail");
+
+        fs::write(
+            &path,
+            "{\"devices\":{\"24ae:4433\":{\"name\":\"partial\"}}}",
+        )
+        .unwrap();
+        let c = Config::load_from(&path).unwrap();
+        let d = c.devices.get("24ae:4433").expect("entry present");
+        assert_eq!(d.name, "partial");
+        // every missing field falls back to its serde default
+        assert!(d.settings.dpi.iter().all(|&v| v == 0));
+        assert_eq!(d.fw_version, None);
+
+        fs::write(&path, "{}").unwrap();
+        let c = Config::load_from(&path).unwrap();
+        assert!(c.devices.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
