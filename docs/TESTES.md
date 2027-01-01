@@ -2,7 +2,7 @@
 
 Ambiente de verificação: Arch/CachyOS, Wayland, mouse Rapoo `24ae:4433`
 (firmware 125) por cabo + dongle `24ae:1233`. Data dos testes ao vivo:
-31/12/2026 (ciclo 1) e 01/01/2027 (ciclo 2, ao final deste relatório).
+31/12/2026 (ciclo 1) e 01/01/2027 (ciclos 2 e 3, ao final deste relatório).
 
 ## Portões de qualidade (todos verdes)
 
@@ -308,3 +308,81 @@ abaixo (**48 → 61**):
   `SIGPIPE → SIG_DFL` (libc): o processo morre quieto com exit 141, como
   qualquer ferramenta Unix. Verificado: `rapoo list | head` → exit 141
   sem panic.
+
+---
+
+# Ciclo 3 — auditorias de olhos-frescos + caça-bugs (01/01/2027)
+
+Objetivo do ciclo: fechar a GUI, rodar duas auditorias independentes de
+olhos-frescos (GUI e backend/CLI), corrigir tudo que encontrado e
+reverificar ao vivo. Resultado: **15 achados corrigidos** (4 GUI + 11
+backend), 61 → **65 testes** verdes, pacote rebuildado e reinstalado.
+N1 (detalhe cosmético trivial da auditoria da GUI) foi intencionalmente
+não aplicado. A GUI foi fechada ao início do ciclo (exit 143) e o
+diretório original `Downloads/Rapoo/RapooGameDev/` permaneceu intacto.
+
+## Achados e correções
+
+### GUI (R1–R4)
+
+| ID | Severidade | Achado | Correção |
+|---|---|---|---|
+| R1 | MED | refresh com device dormindo sobrescrevia os settings com os defaults da leitura falha — edições pendentes do usuário eram destruídas e o próximo apply usava baseline errada | `ReadSnapshot.settings_ok` + `Outcome::Refreshed.settings_ok`; worker só publica settings quando a leitura succeed; UI mantém os últimos valores conhecidos e loga o fallback |
+| R2 | LOW | flash podia ser disparado com outro job em voo (dois jobs de device concorrentes) | `can_flash` exige `in_flight == 0` |
+| R3 | LOW | reconexão pós-flash era um único shot de 3 s — device que re-enumerava lento era declarado perdido | loop de retry 5 × 1 s na GUI (constante `FLASH_RECONNECT_ATTEMPTS`) e no `cmd_update` do CLI; último erro capturado para a mensagem |
+| R4 | LOW | segunda falha entre dois frames substituía a primeira no banner de erro | erros acumulam com `"; "`; o log mantém cada linha separadamente |
+
+### Backend/CLI (A1–A11)
+
+| ID | Arquivo | Achado | Correção |
+|---|---|---|---|
+| A1 | `main.rs` | `monitor` com device surdo/desconectado girava em silêncio para sempre | contador de misses consecutivos: aviso a cada falha (`warning: device query N/3`) e bail com exit ≠ 0 após 3 |
+| A2 | `main.rs` | `rapoo set angle -30` era rejeitado pelo clap (valor iniciando com hífen) | `allow_hyphen_values` no valor de `set`; help documenta o prefixo `--` |
+| A3 | `main.rs` | DPI fora de faixa chegava ao hardware, que o ignorava em silêncio → "verify failed" opaco | validação pré-escrita contra `Catalog::resolve(vid,pid).dpi_range()` quando o modelo tem limites; em falha de verify de campo DPI, hint com a faixa documentada do modelo |
+| A4 | `main.rs` | `rapoo dump addr 0` devolvia "all chunks failed" (engana: length 0 é typo, não device surdo) | `bail!("dump length must be at least 1 byte")`, exit 1 |
+| A5 | `device.rs` | `read_region` estourava u32 perto do topo do espaço de endereço e derrubava o dump inteiro | chunk com overflow é contado como falhado (preenchido `?`) e o prefixo legível continua reportado |
+| A6 | `config.rs` | `save_to` usava tmp fixo `config.json.tmp` (dois processos concorrentes intercalavam no mesmo inode) e sem fsync | tmp com sufixo de PID, `sync_all()` antes do rename e fsync best-effort do directório pai |
+| A7 | `main.rs` | contrato do exit code em falha de save de config era ambíguo | decisão documentada: o save de config **não** falha o comando (exit 0) — a escrita no device é a operação primária; a saída impressa diz "config NOT saved" |
+| A8 | `main.rs`/`gui.rs` | reports empurrados de gerações antigas/desconhecidas apresentavam campos default como estado real | `StatusReport.full_status` (0x07 com payload ≥ 18); CLI imprime `battery=X% ... (partial push)`; GUI mostra "Partial push" + apenas o report raw |
+| A9 | `device.rs` | `write_block` com payload > 24 B era truncado silenciosamente por `build_frame` (verify não detectava a cauda perdida) | `bail!("write block of N bytes exceeds one report (max 24)")` |
+| A10 | `device.rs` | modelo que reporta estado de carga 0 falhava no marker de freshness em toda resposta → "no battery answer" | fallback: aceita qualquer resposta bem-formada e reporta estado "unknown" em vez de dizer que nada respondeu |
+| A11 | `protocol.rs` | (achado na verificação ao vivo) bateria do push antigo 0xBB era lida de `payload[0].min(100)` — o marker fixo 0xB0 clampava em 100 (correto por coincidência com bateria cheia) | decodificação do **par final** verificado ao vivo: `payload[len-2]` = estado (1 descarregando/2 carregando), `payload[len-1]` = %; novo campo `charge_state` + helper `charge_label()` exibidos no CLI e na GUI; push < 2 B marcado inválido |
+
+## Testes novos (61 → 65)
+
+- gui (2): `refreshed_failure_keeps_settings` (R1 — refresh falho mantém os
+  últimos valores; caminho de sucesso adota os novos) e
+  `failed_errors_accumulate` (R4 — duas falhas acumulam no banner).
+- device (2): `read_region_counts_overflowed_chunk_as_failed` (A5 — chunk
+  com overflow conta como falhado e o prefixo legível sobrevive) e
+  `write_block_rejects_oversize_payload` (A9 — 25 B rejeitados; exatamente
+  24 B passa pela guarda).
+- protocol (1 atualizado): `old_battery_push_is_valid` agora cobre A11 —
+  push real `b0 71 b0 04 02 32` decodifica 50% carregando; payload curto
+  (< 2 B) fica indecodificado (`battery_valid = 1`).
+
+**Total: 65/65 verdes em `cargo test` e `cargo build --release`.**
+`cargo fmt` e `cargo clippy --all-targets --all-features -- -D warnings`
+limpos.
+
+## Verificação ao vivo das correções (01/01/2027)
+
+| Comando | Resultado |
+|---|---|
+| `rapoo set angle -30` + `get` | −30 aplicado e lido (A2); restaurado para 0 — exit 0 |
+| `rapoo set dpi.1 65535` | device ignorou (wrote `ff ff` / read back `90 01`) → "verify failed", exit 1 (A3: perfil genérico sem limites no catálogo — a rejeição própria do device + verify captura; com modelo conhecido a validação pré-escrita dispara) |
+| `rapoo set dpi.1 400` + `get` | round-trip ok, exit 0 (regressão A3) |
+| `rapoo dump 0x880 0` | "dump length must be at least 1 byte", exit 1 (A4) |
+| `rapoo dump 0xFFFFFFF8 16` | sem crash/leitura em 0: ambos chunks ilegíveis (device surdo nesse endereço) → bail claro, exit 1 (A5 — overflow contado como falhado; comportamento determinístico fixado pelo teste unitário) |
+| `rapoo --dongle monitor --interval 1` (mouse no cabo) | 2 avisos `device query N/3 failed` + bail "device stopped responding after 3 queries", exit 1 (A1) |
+| `rapoo monitor` | `status: battery=100% charging (partial push)` — push 0xBB honesto com decodificação do par final (A8+A11) |
+| `rapoo info` | fw 125, bateria 100% carregando, exit 0 (A10) |
+| `python3 -m json.tool ~/.config/rapoo/config.json` | JSON válido, nenhum `.tmp` residual (A6) |
+| GUI (novo build) | sobe estável, 0% CPU idle, fechada via SIGTERM (R1–R4 não regressionearam o loop de repaint) |
+
+## Pacote
+
+`makepkg -sf` rebuildado a partir da árvore com as mudanças do ciclo 3
+(6,87 MB) e reinstalado com `pacman -U`; `rapoo --version`, `rapoo info`,
+`rapoo monitor` e `rapoo get` verificados no binário instalado
+`/usr/bin/rapoo`.

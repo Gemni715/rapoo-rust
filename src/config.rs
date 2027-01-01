@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -72,17 +73,35 @@ impl Config {
         self.save_to(&path)
     }
 
-    /// Write to an explicit path atomically: serialize to a temp file, then
-    /// rename over the target. `rename` is atomic within one filesystem, so
-    /// a crash or power loss mid-write can never corrupt an existing config.
+    /// Write to an explicit path atomically: serialize to a temp file, flush
+    /// it, then rename over the target. `rename` is atomic within one
+    /// filesystem, and the `sync_all` before it means the renamed file
+    /// already holds the data, so a crash or power loss mid-write can never
+    /// corrupt or empty an existing config (finding A6). The temp name carries
+    /// the PID so two concurrent `rapoo set` processes do not interleave into
+    /// the same inode before their renames.
     pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         let raw = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, &raw).with_context(|| format!("writing {}", tmp.display()))?;
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        {
+            let mut f =
+                fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+            f.write_all(raw.as_bytes())
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            f.sync_all()
+                .with_context(|| format!("flushing {}", tmp.display()))?;
+        }
         fs::rename(&tmp, path).with_context(|| format!("installing {}", path.display()))?;
+        // fsync the parent directory so the rename itself is durable. Best
+        // effort: some filesystems reject directory fsync.
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 

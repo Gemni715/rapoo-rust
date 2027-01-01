@@ -424,6 +424,17 @@ impl Device {
 
     /// Write a block and read it back; resend on mismatch.
     pub fn write_block(&mut self, addr: u32, data: &[u8]) -> Result<()> {
+        // One frame carries at most MAX_PAYLOAD bytes; `build_frame` would
+        // silently truncate anything larger, so fail loudly instead (the
+        // verify step below could not detect the lost tail). Current callers
+        // only pass blocks <= 16 bytes; this guards the API edge (finding A9).
+        if data.len() > protocol::MAX_PAYLOAD {
+            bail!(
+                "write block of {} bytes exceeds one report (max {})",
+                data.len(),
+                protocol::MAX_PAYLOAD
+            );
+        }
         let mut back: Vec<u8> = vec![];
         for attempt in 0..STALE_RETRIES {
             self.request(&self.frame(protocol::CMD_WRITE, addr, data))?;
@@ -477,18 +488,25 @@ impl Device {
         let mut off = 0usize;
         while off < len {
             let chunk = (8).min(len - off);
-            // checked arithmetic: `addr + off` used to overflow u32 near
-            // the top of the address space (panic in debug, wrong address
-            // in release).
+            // checked arithmetic: `addr + off` overflows u32 near the top
+            // of the address space. An overflowing chunk is counted as
+            // failed (filled with `?`) instead of failing the whole dump,
+            // so a readable prefix is still reported (finding A5).
             let at = u64::from(addr)
                 .checked_add(off as u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .context("region address overflows u32")?;
-            match self.read_block(at, chunk) {
-                Ok(c) => out.extend_from_slice(&c),
-                Err(e) => {
+                .and_then(|v| u32::try_from(v).ok());
+            match at {
+                Some(at) => match self.read_block(at, chunk) {
+                    Ok(c) => out.extend_from_slice(&c),
+                    Err(e) => {
+                        failed += 1;
+                        log::warn!("region read at 0x{at:03X} failed: {e}");
+                        out.extend(std::iter::repeat_n(b'?', chunk));
+                    }
+                },
+                None => {
                     failed += 1;
-                    log::warn!("region read at 0x{:03X} failed: {}", at, e);
+                    log::warn!("region address 0x{addr:03X}+{off} overflows u32");
                     out.extend(std::iter::repeat_n(b'?', chunk));
                 }
             }
@@ -503,15 +521,26 @@ impl Device {
 
     /// (battery percent, charge state).
     pub fn battery(&mut self) -> Result<(u8, &'static str)> {
-        let resp = self
-            .battery_resp()
-            .context("no battery answer from the device")?;
-        let state = match resp[1] {
-            1 => "discharging",
-            2 => "charging",
-            _ => "unknown",
-        };
-        Ok((resp[2].min(100), state))
+        // `battery_resp()` validates the freshness marker (byte 1 != 0). A
+        // model reporting charge-state 0 (full/unknown) fails that check on
+        // every answer, so fall back to accepting any well-formed answer and
+        // report the state as "unknown" instead of claiming no answer ever
+        // arrived (finding A10).
+        if let Some(resp) = self.battery_resp() {
+            let state = match resp[1] {
+                1 => "discharging",
+                2 => "charging",
+                _ => "unknown",
+            };
+            return Ok((resp[2].min(100), state));
+        }
+        for _ in 0..STALE_RETRIES {
+            let resp = self.request(&self.frame_len(protocol::CMD_BATTERY, 0, 0))?;
+            if resp.len() >= 3 {
+                return Ok((resp[2].min(100), "unknown"));
+            }
+        }
+        bail!("no battery answer from the device")
     }
 
     /// Firmware version as a raw u32 (opcode 0xA3).
@@ -773,5 +802,54 @@ mod tests {
         let (data, failed) = dev.read_region(0x600, 8).unwrap();
         assert_eq!(failed, 1);
         assert_eq!(data, vec![b'?'; 8]);
+    }
+
+    /// A5: a chunk whose address overflows u32 is counted as failed instead
+    /// of failing the whole dump, so a readable prefix is still reported.
+    #[test]
+    fn read_region_counts_overflowed_chunk_as_failed() {
+        let retained = vec![0x01u8, 0, 0, 0, 0x00];
+        let battery_ok = vec![0x01u8, 0x02, 100, 0, 0];
+        let data_ok: Vec<u8> = {
+            let mut v = vec![0x01u8, 0, 0, 0];
+            v.extend(0x11..=0x18);
+            v
+        };
+        let t = MockTransport::new(vec![
+            retained.clone(),
+            battery_ok.clone(),
+            retained.clone(),
+            data_ok.clone(),
+        ]);
+        let mut dev = Device::for_test(Link::Wired, Box::new(t));
+        // 0xFFFFFFF8 + 8 overflows u32: chunk 1 (0xFFFFFFF8) reads, chunk 2
+        // (0x1_0000_0000) overflows and is counted as failed.
+        let (data, failed) = dev.read_region(0xFFFFFFF8, 16).unwrap();
+        assert_eq!(failed, 1, "only the overflowing chunk fails");
+        assert_eq!(&data[..8], &data_ok[4..], "first chunk is readable");
+        assert_eq!(&data[8..], &[b'?'; 8], "overflowed chunk is '?'");
+    }
+
+    /// A9: write_block rejects payloads larger than one report instead of
+    /// silently truncating them (build_frame would clamp to MAX_PAYLOAD and
+    /// the verify step could not detect the lost tail).
+    #[test]
+    fn write_block_rejects_oversize_payload() {
+        let t = MockTransport::new(vec![]);
+        let mut dev = Device::for_test(Link::Wired, Box::new(t));
+        let big = vec![0xAAu8; protocol::MAX_PAYLOAD + 1]; // 25 bytes
+        let err = dev.write_block(0x600, &big).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds one report"),
+            "unexpected error: {err:#}"
+        );
+        // exactly MAX_PAYLOAD passes the guard (the deaf mock then fails the
+        // exchange with a different error).
+        let exact = vec![0xAAu8; protocol::MAX_PAYLOAD];
+        let err2 = dev.write_block(0x600, &exact).unwrap_err();
+        assert!(
+            !err2.to_string().contains("exceeds one report"),
+            "MAX_PAYLOAD must not trip the oversize guard: {err2:#}"
+        );
     }
 }

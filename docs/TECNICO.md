@@ -52,6 +52,19 @@ feitas em pedaços.
 `[2..6]` DPI x/y (u16 LE), `[7]` bateria %, `[10]` código de polling,
 `[17]` estado RF/RSSI. O campo `backlight_mode` vive no payload[8].
 
+### Status report empurrado — gerações antigas (0xBB)
+
+O device de teste (fw 125, `24ae:4433`) empurra o report antigo `0xBB`
+(~1,5 s), ex.: `bb b0 71 b0 04 02 64`. Layout verificado ao vivo:
+`payload[0]` é um **marker fixo** (`0xB0`), **não** o nível de bateria —
+a bateria vive no **par final**: `payload[len-2]` = estado de carga
+(1 = descarregando, 2 = carregando) e `payload[len-1]` = percentual
+(0x64 = 100%). O parser decodifica exatamente esse par
+(`charge_state`/`battery_pct`) e marca o report como **parcial** (apenas a
+bateria é confiável; CLI e GUI não apresentam os campos default como
+estado real). Push com < 2 bytes não é decodificado
+(`battery_valid = 1` = nível não usável).
+
 ### Tabela de polling (código ↔ Hz)
 
 | Hz | 125 | 250 | 500 | 1000 | 2000 | 4000 | 8000 |

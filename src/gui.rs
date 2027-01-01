@@ -74,6 +74,12 @@ const TAB_NAMES: [(Tab, &str, &str); 6] = [
 const DPI_MIN: u32 = 50;
 const DPI_MAX: u32 = 30000;
 
+/// Reconnect attempts after a firmware flash: the device reboots into the
+/// new firmware and may re-enumerate slowly, so the worker retries for a
+/// few seconds instead of one 3 s shot (finding R3). The CLI's `cmd_update`
+/// mirrors this loop.
+const FLASH_RECONNECT_ATTEMPTS: u32 = 5;
+
 // ---------------------------------------------------------------------------
 // Device worker (finding G1).
 //
@@ -122,6 +128,9 @@ enum Outcome {
     },
     Refreshed {
         settings: Settings,
+        /// False when the settings read failed: `settings` then holds
+        /// defaults and the UI must keep its last known values (R1).
+        settings_ok: bool,
         battery: Option<(u8, &'static str)>,
         fw_version: Option<u32>,
         warnings: Vec<String>,
@@ -196,10 +205,14 @@ fn connect_session(catalog: &Catalog, want_dongle: bool) -> Result<Session> {
 
 /// Result of a full read: blocks + settings + battery + firmware version,
 /// with partial failures reported as warnings instead of killing the read
-/// (finding G3c).
+/// (finding G3c). `settings_ok` tells the caller whether `read_blocks`
+/// succeeded: when false, `blocks`/`settings` are defaults and must not be
+/// presented as the device state nor adopted as the write baseline
+/// (finding R1 — a sleeping device used to clobber pending edits).
 struct ReadSnapshot {
     blocks: BlockMap,
     settings: Settings,
+    settings_ok: bool,
     battery: Option<(u8, &'static str)>,
     fw_version: Option<u32>,
     warnings: Vec<String>,
@@ -207,11 +220,11 @@ struct ReadSnapshot {
 
 fn read_all(dev: &mut Device) -> ReadSnapshot {
     let mut warnings = vec![];
-    let blocks = match dev.read_blocks() {
-        Ok(b) => b,
+    let (blocks, settings_ok) = match dev.read_blocks() {
+        Ok(b) => (b, true),
         Err(e) => {
             warnings.push(format!("read settings: {e:#}"));
-            BlockMap::default()
+            (BlockMap::default(), false)
         }
     };
     let settings = Settings::from_blocks(&blocks);
@@ -232,6 +245,7 @@ fn read_all(dev: &mut Device) -> ReadSnapshot {
     ReadSnapshot {
         blocks,
         settings,
+        settings_ok,
         battery,
         fw_version,
         warnings,
@@ -326,9 +340,16 @@ fn worker(cmd_rx: mpsc::Receiver<Job>, tx: mpsc::Sender<Outcome>, mut want_dongl
                 }
                 Some(sess) => {
                     let snap = read_all(&mut sess.dev);
-                    blocks = snap.blocks;
+                    // Only advance the write baseline on a successful read:
+                    // a sleeping device used to reset it to defaults, which
+                    // made the next apply compare defaults against defaults
+                    // and write nothing (finding R1).
+                    if snap.settings_ok {
+                        blocks = snap.blocks;
+                    }
                     let _ = tx.send(Outcome::Refreshed {
                         settings: snap.settings,
+                        settings_ok: snap.settings_ok,
                         battery: snap.battery,
                         fw_version: snap.fw_version,
                         warnings: snap.warnings,
@@ -434,15 +455,27 @@ fn worker(cmd_rx: mpsc::Receiver<Job>, tx: mpsc::Sender<Outcome>, mut want_dongl
                     let _ = tx.send(Outcome::FlashProgress(done, total));
                 }) {
                     Ok(()) => {
-                        // The device reboots into the new firmware: wait
-                        // and re-acquire it, mirroring the CLI's
-                        // `cmd_update` (finding G5). On success the block
+                        // The device reboots into the new firmware and may
+                        // re-enumerate slowly: retry for a few seconds
+                        // instead of one 3 s shot (finding R3), mirroring
+                        // the CLI's `cmd_update`. On success the block
                         // snapshot is re-read too, so the next apply does
                         // not write against a pre-flash baseline
                         // (finding B14).
-                        std::thread::sleep(Duration::from_secs(3));
-                        match connect_session(catalog, want_dongle) {
-                            Ok(mut sess2) => {
+                        let mut reconnected = None;
+                        let mut last_err = None;
+                        for _ in 0..FLASH_RECONNECT_ATTEMPTS {
+                            std::thread::sleep(Duration::from_secs(1));
+                            match connect_session(catalog, want_dongle) {
+                                Ok(sess2) => {
+                                    reconnected = Some(sess2);
+                                    break;
+                                }
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
+                        match reconnected {
+                            Some(mut sess2) => {
                                 let snap = read_all(&mut sess2.dev);
                                 blocks = snap.blocks;
                                 let fw_version = snap.fw_version;
@@ -454,7 +487,7 @@ fn worker(cmd_rx: mpsc::Receiver<Job>, tx: mpsc::Sender<Outcome>, mut want_dongl
                                     cfg.device_mut(sess2.vid, sess2.pid).fw_version = Some(v);
                                     let _ = cfg.save();
                                 }
-                                let reconnected = FlashReconnect {
+                                let rc = FlashReconnect {
                                     vid: sess2.vid,
                                     pid: sess2.pid,
                                     profile: sess2.profile.clone(),
@@ -466,13 +499,17 @@ fn worker(cmd_rx: mpsc::Receiver<Job>, tx: mpsc::Sender<Outcome>, mut want_dongl
                                 session = Some(sess2);
                                 let _ = tx.send(Outcome::Flashed {
                                     fw_version,
-                                    reconnected: Some(reconnected),
+                                    reconnected: Some(rc),
                                 });
                             }
-                            Err(e) => {
+                            None => {
                                 session = None;
-                                let _ = tx
-                                    .send(Outcome::Warned(format!("reconnect after flash: {e:#}")));
+                                let _ = tx.send(Outcome::Warned(format!(
+                                    "reconnect after flash: {}",
+                                    last_err
+                                        .map(|e| format!("{e:#}"))
+                                        .unwrap_or_else(|| "device did not reappear".into())
+                                )));
                                 let _ = tx.send(Outcome::Flashed {
                                     fw_version: None,
                                     reconnected: None,
@@ -670,18 +707,26 @@ impl RapooApp {
             }
             Outcome::Refreshed {
                 settings,
+                settings_ok,
                 battery,
                 fw_version,
                 warnings,
             } => {
-                self.settings = settings;
+                if settings_ok {
+                    self.settings = settings;
+                    self.log("device refreshed");
+                } else {
+                    // Keep the last known values instead of presenting the
+                    // defaults of a failed read as the device state, and do
+                    // not destroy the user's pending edits (finding R1).
+                    self.log("refresh: settings unreadable — keeping last known values");
+                }
                 if battery.is_some() {
                     self.battery = battery;
                 }
                 if fw_version.is_some() {
                     self.fw_version = fw_version;
                 }
-                self.log("device refreshed");
                 for w in warnings {
                     self.log(format!("warning: {w}"));
                 }
@@ -755,7 +800,14 @@ impl RapooApp {
                 }
             }
             Outcome::Failed { stage, msg } => {
-                self.error = Some(format!("{stage}: {msg}"));
+                let line = format!("{stage}: {msg}");
+                // Accumulate so two jobs failing between two frames do not
+                // hide the first error from the banner (finding R4); the log
+                // already keeps every line.
+                match self.error.take() {
+                    Some(prev) => self.error = Some(format!("{prev}; {line}")),
+                    None => self.error = Some(line),
+                }
                 self.log(format!("error ({stage}): {msg}"));
             }
             Outcome::Warned(msg) => {
@@ -1057,32 +1109,50 @@ impl RapooApp {
                         );
                     });
                     ui.add_space(10.0);
-                    kv_grid(
-                        ui,
-                        "status_kv",
-                        &[
-                            (
-                                "Connection".to_string(),
-                                if s.is_wired() { "wired" } else { "wireless" }.to_string(),
+                    if s.full_status {
+                        kv_grid(
+                            ui,
+                            "status_kv",
+                            &[
+                                (
+                                    "Connection".to_string(),
+                                    if s.is_wired() { "wired" } else { "wireless" }.to_string(),
+                                ),
+                                (
+                                    "DPI stage".to_string(),
+                                    format!("{} ({}x{})", s.active_stage, s.dpi_x, s.dpi_y),
+                                ),
+                                (
+                                    "Polling".to_string(),
+                                    code_to_hz(s.polling_code)
+                                        .map(|h| format!("{h} Hz"))
+                                        .unwrap_or_else(|| format!("raw 0x{:02x}", s.polling_code)),
+                                ),
+                                ("Profile".to_string(), format!("{}", s.profile)),
+                                (
+                                    "RF link".to_string(),
+                                    format!("connected={} · rssi={}", s.rf_connected, s.rf_rssi),
+                                ),
+                                ("Raw report".to_string(), hex(&s.raw)),
+                            ],
+                        );
+                    } else {
+                        // Older/unknown generation (e.g. the 0xBB battery
+                        // push): only the battery is decoded, so do not
+                        // present the defaulted fields as real state
+                        // (finding A8). The charge state is decoded from the
+                        // push's final pair (finding A11).
+                        ui.colored_label(
+                            WEAK,
+                            format!(
+                                "Partial push — this device generation only reports the \
+                                 battery: {}% ({}).",
+                                s.battery_pct,
+                                crate::protocol::charge_label(s.charge_state)
                             ),
-                            (
-                                "DPI stage".to_string(),
-                                format!("{} ({}x{})", s.active_stage, s.dpi_x, s.dpi_y),
-                            ),
-                            (
-                                "Polling".to_string(),
-                                code_to_hz(s.polling_code)
-                                    .map(|h| format!("{h} Hz"))
-                                    .unwrap_or_else(|| format!("raw 0x{:02x}", s.polling_code)),
-                            ),
-                            ("Profile".to_string(), format!("{}", s.profile)),
-                            (
-                                "RF link".to_string(),
-                                format!("connected={} · rssi={}", s.rf_connected, s.rf_rssi),
-                            ),
-                            ("Raw report".to_string(), hex(&s.raw)),
-                        ],
-                    );
+                        );
+                        kv_grid(ui, "status_kv", &[("Raw report".to_string(), hex(&s.raw))]);
+                    }
                 }
                 None => {
                     ui.colored_label(
@@ -1523,8 +1593,11 @@ impl RapooApp {
             // jobs to the worker, so the window never freezes during the
             // transfer and a progress bar tracks it (finding G5). Cloning the
             // Arc costs one refcount bump instead of a deep Vec copy per
-            // frame (finding G12).
-            let can_flash = self.fw_package.is_some() && self.connected;
+            // frame (finding G12). Flash is gated by `in_flight` like every
+            // other job button: `connected` stays true during a flash, so
+            // without the gate a second click would enqueue a redundant
+            // re-flash behind the first (finding R2).
+            let can_flash = self.fw_package.is_some() && self.connected && self.in_flight == 0;
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(self.in_flight == 0, egui::Button::new("Load package"))
@@ -2016,5 +2089,76 @@ mod tests {
         app.apply_outcome(Outcome::Battery((50, "charging")));
         app.apply_outcome(Outcome::FwVersion(7));
         assert_eq!(app.in_flight, 3);
+    }
+
+    /// R1 regression: a refresh whose settings read failed must not clobber
+    /// the last known values (e.g. the user's pending edits) with the
+    /// defaults of the failed read.
+    #[test]
+    fn refreshed_failure_keeps_settings() {
+        let mut app = app_without_worker();
+        app.connected = true;
+        app.settings.dpi[0] = 1600;
+        app.settings.dpi[1] = 800;
+        app.in_flight = 1;
+
+        app.apply_outcome(Outcome::Refreshed {
+            settings: Settings::default(), // defaults of the failed read
+            settings_ok: false,
+            battery: None,
+            fw_version: None,
+            warnings: vec![],
+        });
+
+        assert_eq!(app.settings.dpi[0], 1600, "last known dpi.1 kept");
+        assert_eq!(app.settings.dpi[1], 800, "last known dpi.2 kept");
+        assert_eq!(app.in_flight, 0, "terminal outcome completes the job");
+        assert!(
+            app.log
+                .iter()
+                .any(|l| l.contains("keeping last known values")),
+            "must log the fallback: {:?}",
+            app.log
+        );
+
+        // And the successful path still adopts the new settings.
+        let mut s = Settings::default();
+        s.dpi[0] = 3200;
+        app.apply_outcome(Outcome::Refreshed {
+            settings: s,
+            settings_ok: true,
+            battery: None,
+            fw_version: None,
+            warnings: vec![],
+        });
+        assert_eq!(app.settings.dpi[0], 3200);
+    }
+
+    /// R4 regression: two failures arriving between frames must not hide the
+    /// first error — the banner accumulates them.
+    #[test]
+    fn failed_errors_accumulate() {
+        let mut app = app_without_worker();
+        app.in_flight = 2;
+
+        app.apply_outcome(Outcome::Failed {
+            stage: "read",
+            msg: "first".into(),
+        });
+        assert_eq!(app.error.as_deref(), Some("read: first"));
+
+        app.apply_outcome(Outcome::Failed {
+            stage: "apply",
+            msg: "second".into(),
+        });
+        assert_eq!(
+            app.error.as_deref(),
+            Some("read: first; apply: second"),
+            "the second failure must not hide the first"
+        );
+        assert_eq!(app.in_flight, 0);
+        // the log keeps every line separately
+        assert!(app.log.iter().any(|l| l.contains("first")));
+        assert!(app.log.iter().any(|l| l.contains("second")));
     }
 }

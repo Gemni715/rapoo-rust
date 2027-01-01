@@ -62,6 +62,16 @@ pub fn code_to_hz(code: u8) -> Option<u32> {
     POLL_RATES.iter().find(|(_, c)| *c == code).map(|(h, _)| *h)
 }
 
+/// Human-readable charge state of an old-generation (0xBB) push
+/// (finding A11): 1 = discharging, 2 = charging, anything else unknown.
+pub fn charge_label(state: u8) -> &'static str {
+    match state {
+        1 => "discharging",
+        2 => "charging",
+        _ => "state unknown",
+    }
+}
+
 /// Build a 32-byte command frame (report id included). Payloads longer than
 /// [`MAX_PAYLOAD`] are truncated, and the length byte reflects what is
 /// actually on the wire (finding B1 — it used to be written before the
@@ -155,6 +165,10 @@ pub struct StatusReport {
     /// 0 = battery level valid.
     pub battery_valid: u8,
     pub battery_pct: u8,
+    /// Charge state of old-generation (0xBB) pushes: 0 = unknown,
+    /// 1 = discharging, 2 = charging. Stays 0 for full 0x07 reports, whose
+    /// state travels on the battery query instead (finding A11).
+    pub charge_state: u8,
     pub backlight_mode: u8,
     pub scan_rate_index: u8,
     /// Raw polling code of the active link.
@@ -166,6 +180,11 @@ pub struct StatusReport {
     pub sensor_mode: u8,
     pub rf_connected: bool,
     pub rf_rssi: u8,
+    /// True when this report is a full 0x07 status (payload >= 18) and every
+    /// field above is decoded. Older/unknown generations (e.g. the 0xBB
+    /// battery push) only carry the battery, so consumers must not present
+    /// the defaulted fields as real state (finding A8).
+    pub full_status: bool,
     /// Raw payload (kept for older/unknown report ids).
     pub raw: Vec<u8>,
 }
@@ -186,6 +205,7 @@ impl StatusReport {
         };
         match rid {
             STATUS_REPORT_NEW if payload.len() >= 18 => {
+                r.full_status = true;
                 r.connection = payload[0] & 0x0F;
                 r.sensor_class = payload[0] >> 4;
                 r.active_stage = payload[1];
@@ -206,15 +226,27 @@ impl StatusReport {
             }
             _ => {
                 // Older generation (0xBB battery push) or unknown: expose raw
-                // bytes; the battery percent of the old generation is the
-                // first non-zero payload byte (heuristic, marked experimental).
-                if rid == STATUS_REPORT_OLD && !payload.is_empty() {
-                    r.battery_pct = payload[0].min(100);
-                    // 0 = valid, the same convention as the 0x07 layout
-                    // (finding G11 — the GUI renders `battery_valid == 0`
-                    // as a valid level, so marking this 1 made every old
-                    // push render as "stale").
-                    r.battery_valid = 0;
+                // bytes. Live-verified layout (docs/TECNICO.md): the battery
+                // travels in the FINAL pair — `payload[len-2]` is the charge
+                // state (1 = discharging, 2 = charging) and `payload[len-1]`
+                // the percent; `payload[0]` is a fixed 0xB0 marker, not the
+                // level (finding A11 — the old heuristic clamped that marker
+                // 0xB0 to 100 and read 100% only by coincidence).
+                if rid == STATUS_REPORT_OLD {
+                    if payload.len() >= 2 {
+                        r.charge_state = payload[payload.len() - 2];
+                        r.battery_pct = payload[payload.len() - 1].min(100);
+                        // 0 = valid, the same convention as the 0x07 layout
+                        // (finding G11 — the GUI renders `battery_valid == 0`
+                        // as a valid level, so marking this 1 made every old
+                        // push render as "stale").
+                        r.battery_valid = 0;
+                    } else {
+                        // Too short to carry the battery pair: mark the level
+                        // as not usable (1 = invalid, the 0x07 convention)
+                        // instead of defaulting to a misleading "0% valid".
+                        r.battery_valid = 1;
+                    }
                 }
             }
         }
@@ -344,10 +376,21 @@ mod tests {
 
     /// G11 regression: old-generation 0xBB pushes must be marked valid
     /// (`battery_valid == 0`), matching the struct contract and the GUI.
+    /// A11: the battery travels in the final pair (state, percent) — the
+    /// recorded live push `bb b0 71 b0 04 02 64` decodes to charging @ 100%.
     #[test]
     fn old_battery_push_is_valid() {
-        let r = StatusReport::parse(STATUS_REPORT_OLD, &[87]);
-        assert_eq!(r.battery_pct, 87);
+        let r = StatusReport::parse(STATUS_REPORT_OLD, &[0xB0, 0x71, 0xB0, 0x04, 0x02, 0x32]);
+        assert_eq!(
+            r.battery_pct, 50,
+            "percent is the last byte, not the 0xB0 marker"
+        );
+        assert_eq!(r.charge_state, 2, "state is the second-to-last byte");
         assert_eq!(r.battery_valid, 0);
+        assert!(!r.full_status);
+        // A payload too short to carry the pair is left undecoded.
+        let short = StatusReport::parse(STATUS_REPORT_OLD, &[87]);
+        assert_eq!(short.battery_pct, 0);
+        assert_eq!(short.battery_valid, 1);
     }
 }

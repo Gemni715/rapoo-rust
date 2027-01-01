@@ -64,7 +64,9 @@ enum Cmd {
         /// polling.cable, scan, lod, motion, snap, ripple, glass, angle,
         /// debounce.press, debounce.release, sleep).
         field: String,
-        /// New value.
+        /// New value. Negative values are accepted (e.g. `angle -30`);
+        /// prefix with `--` only if the value itself starts with a dash.
+        #[arg(allow_hyphen_values = true)]
         value: String,
     },
     /// Live-monitor pushed status reports (Ctrl-C to stop).
@@ -299,8 +301,39 @@ fn cmd_set(dongle: bool, field: &str, value: &str) -> Result<()> {
     let before = field_get(&settings, field)?;
     field_set(&mut settings, field, value)?;
     let after = field_get(&settings, field)?;
-    let changed = dev.write_settings(&blocks, &settings)?;
-    // save to user config (a failed save must not be reported as "saved")
+    // Reject an out-of-range DPI before the hardware silently ignores it and
+    // the verify step fails with an opaque "verify failed" (finding A3). The
+    // catalog carries per-model limits; the GUI already enforces them.
+    let catalog = Catalog::load()?;
+    if let Some((min, max)) = catalog.resolve(vid, pid).dpi_range() {
+        if let Some(v) = dpi_value_for(field, &settings) {
+            if v < min || v > max {
+                bail!("{field} = {v} is outside this model's DPI range {min}..={max}");
+            }
+        }
+    }
+    let changed = match dev.write_settings(&blocks, &settings) {
+        Ok(n) => n,
+        Err(e) => {
+            // A DPI write that fails verification on hardware that silently
+            // ignored the value: point at the model's documented range when
+            // the catalog knows it, so the failure is actionable (finding
+            // A3, second half).
+            if dpi_value_for(field, &settings).is_some() {
+                if let Some((min, max)) = catalog.resolve(vid, pid).dpi_range() {
+                    eprintln!(
+                        "hint: {name} accepts dpi {min}..={max} (this model's documented range)"
+                    );
+                }
+            }
+            return Err(e);
+        }
+    };
+    // Save to the user config mirror. Exit-code contract (finding A7): the
+    // device write above is the primary operation, so a failed config save
+    // is reported ("config NOT saved") but does NOT fail the command — the
+    // value really was applied to the device. Scripts should treat the
+    // printed line, not just the exit code, when the mirror matters.
     let mut cfg = match Config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -334,26 +367,53 @@ fn cmd_monitor(dongle: bool, interval: u64) -> Result<()> {
     // the CLI documents `interval` in SECONDS; the loop ticks every 50 ms,
     // so convert once (saturating: a huge interval must not overflow).
     let every = interval.max(1).saturating_mul(20);
+    // Consecutive on-demand-query failures: a disconnected or deaf device
+    // used to make this loop spin silently forever (finding A1). After
+    // MONITOR_MAX_MISSES misses in a row, report and exit non-zero.
+    let mut misses = 0u32;
+    const MONITOR_MAX_MISSES: u32 = 3;
     loop {
         if let Some(s) = dev.poll_status() {
             if last.as_ref() != Some(&s) {
-                println!(
-                    "status: conn={} battery={}% stage={} polling={}Hz profile={}",
-                    if s.is_wired() { "wired" } else { "wireless" },
-                    s.battery_pct,
-                    s.active_stage,
-                    code_to_hz(s.polling_code)
-                        .map(|h| h.to_string())
-                        .unwrap_or_else(|| format!("0x{:02X}", s.polling_code)),
-                    s.profile
-                );
+                if s.full_status {
+                    println!(
+                        "status: conn={} battery={}% stage={} polling={}Hz profile={}",
+                        if s.is_wired() { "wired" } else { "wireless" },
+                        s.battery_pct,
+                        s.active_stage,
+                        code_to_hz(s.polling_code)
+                            .map(|h| h.to_string())
+                            .unwrap_or_else(|| format!("0x{:02X}", s.polling_code)),
+                        s.profile
+                    );
+                } else {
+                    // Older/unknown generation: only the battery is decoded;
+                    // do not present the defaulted fields as real state
+                    // (finding A8). The charge state comes from the final
+                    // pair of the push (finding A11).
+                    println!(
+                        "status: battery={}% {} (partial push)",
+                        s.battery_pct,
+                        crate::protocol::charge_label(s.charge_state)
+                    );
+                }
                 last = Some(s);
             }
         }
         ticks += 1;
         if ticks.is_multiple_of(every) {
-            if let Ok((pct, state)) = dev.battery() {
-                println!("battery: {pct}% {state}");
+            match dev.battery() {
+                Ok((pct, state)) => {
+                    misses = 0;
+                    println!("battery: {pct}% {state}");
+                }
+                Err(e) => {
+                    misses += 1;
+                    if misses >= MONITOR_MAX_MISSES {
+                        bail!("device stopped responding after {misses} queries: {e:#}");
+                    }
+                    eprintln!("warning: device query {misses}/{MONITOR_MAX_MISSES} failed: {e:#}");
+                }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -435,24 +495,33 @@ fn cmd_update(
     // The device reboots into the new firmware. Reconnecting is best
     // effort (finding B5): a hard `?` here made a *successful* flash exit
     // non-zero and skipped the config save, so the next run saw the old
-    // version and reflashed the same package.
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    // version and reflashed the same package. The device may re-enumerate
+    // slowly: retry a few 1 s attempts instead of one 3 s shot (finding
+    // R3, mirroring the GUI worker's flash reconnect).
+    const RECONNECT_ATTEMPTS: u32 = 5;
     let mut saved_version = false;
-    match connect(dongle) {
-        Ok((mut dev2, _n2, v2, p2)) => {
-            let new_ver = dev2.firmware_version().ok();
-            println!("firmware version after update: {}", opt_u32(new_ver));
-            if let Some(v) = new_ver {
-                // Key by the *reconnected* identity: a firmware update can
-                // change the PID (finding B5).
-                cfg.device_mut(v2, p2).fw_version = Some(v);
-                saved_version = true;
+    let mut last_err = None;
+    for _ in 0..RECONNECT_ATTEMPTS {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        match connect(dongle) {
+            Ok((mut dev2, _n2, v2, p2)) => {
+                let new_ver = dev2.firmware_version().ok();
+                println!("firmware version after update: {}", opt_u32(new_ver));
+                if let Some(v) = new_ver {
+                    // Key by the *reconnected* identity: a firmware update can
+                    // change the PID (finding B5).
+                    cfg.device_mut(v2, p2).fw_version = Some(v);
+                    saved_version = true;
+                }
+                last_err = None;
+                break;
             }
+            Err(e) => last_err = Some(e),
         }
-        Err(e) => {
-            println!("flash complete, but the device did not re-enumerate: {e:#}");
-            println!("replug it and run `rapoo info` to confirm the new version");
-        }
+    }
+    if let Some(e) = last_err {
+        println!("flash complete, but the device did not re-enumerate: {e:#}");
+        println!("replug it and run `rapoo info` to confirm the new version");
     }
     if saved_version {
         if let Err(e) = cfg.save() {
@@ -464,6 +533,11 @@ fn cmd_update(
 
 fn cmd_dump(dongle: bool, addr: &str, len: usize) -> Result<()> {
     let addr = parse_u32(addr)?;
+    if len == 0 {
+        // Distinct from "all chunks failed": a zero length is a typo, not a
+        // deaf device (finding A4).
+        bail!("dump length must be at least 1 byte");
+    }
     // guard against runaway reads: each 8-byte chunk costs one exchange
     // (~50 ms), so a huge length would take hours without feedback.
     const MAX_DUMP: usize = 1 << 20; // 1 MiB
@@ -682,6 +756,29 @@ fn field_set(s: &mut Settings, name: &str, value: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The DPI value a `set` field writes, for range validation (finding A3).
+/// `None` for non-DPI fields and for `dpi.active` (an index, not a DPI).
+fn dpi_value_for(field: &str, s: &Settings) -> Option<u32> {
+    if field == "dpi.active" {
+        return None;
+    }
+    if let Some(stage) = field.strip_prefix("dpi.y.") {
+        let idx: usize = stage.parse().ok()?;
+        return idx
+            .checked_sub(1)
+            .and_then(|i| s.dpi_y.get(i))
+            .map(|&v| u32::from(v));
+    }
+    if let Some(stage) = field.strip_prefix("dpi.") {
+        let idx: usize = stage.parse().ok()?;
+        return idx
+            .checked_sub(1)
+            .and_then(|i| s.dpi.get(i))
+            .map(|&v| u32::from(v));
+    }
+    None
 }
 
 fn parse_bool(v: &str) -> Result<bool> {
